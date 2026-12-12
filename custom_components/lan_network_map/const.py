@@ -2,7 +2,7 @@
 
 DOMAIN = "lan_network_map"
 NAME = "LAN Network Map"
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 
 PANEL_URL_PATH = "lan-network-map"
 PANEL_TITLE = "Network Map"
@@ -33,9 +33,12 @@ DEFAULT_AUTO_DISCOVER = True
 CATEGORIES = (
     "network",
     "server",
+    "vm",
+    "printer",
     "nvr",
     "camera",
     "iot",
+    "media",
     "client",
 )
 

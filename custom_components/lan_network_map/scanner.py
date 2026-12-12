@@ -65,10 +65,10 @@ _OUI_MAP: dict[str, tuple[str, str]] = {
     "48:8f:5a": ("network", "MikroTik Router"),
     "d4:ca:6d": ("network", "MikroTik Router"),
     "64:d1:54": ("network", "MikroTik Router"),
-    "bc:24:11": ("server", "Proxmox VM / LXC"),
+    "bc:24:11": ("vm", "Proxmox VM / LXC"),
     "6c:4b:90": ("server", "Server / Host"),
     "b4:45:06": ("server", "Dell Server / NAS"),
-    "3c:2a:f4": ("server", "Brother Printer"),
+    "3c:2a:f4": ("printer", "Brother Printer"),
     "b8:27:eb": ("server", "Raspberry Pi"),
     "dc:a6:32": ("server", "Raspberry Pi"),
     "e4:5f:01": ("server", "Raspberry Pi"),
@@ -92,9 +92,9 @@ _OUI_MAP: dict[str, tuple[str, str]] = {
     "a0:20:a6": ("iot", "Espressif ESP"),
     "a8:80:55": ("iot", "Tuya / OpenBeken IoT"),
     "d8:c8:0c": ("iot", "Tuya Smart Device"),
-    "00:f6:20": ("iot", "Google / Nest"),
-    "50:f5:da": ("iot", "Amazon Echo / Fire"),
-    "a0:6f:aa": ("iot", "LG Smart TV / Appliance"),
+    "00:f6:20": ("media", "Google / Nest Speaker"),
+    "50:f5:da": ("media", "Amazon Echo / Fire"),
+    "a0:6f:aa": ("media", "LG Smart TV"),
 }
 
 
@@ -151,7 +151,7 @@ async def async_ping_host(ip: str, timeout: float = 1.0) -> tuple[bool, float | 
 
 async def async_probe_ports(
     ip: str,
-    ports: tuple[int, ...] = (80, 443, 554, 22, 8123, 9100, 6668, 8000, 8006),
+    ports: tuple[int, ...] = (80, 443, 554, 22, 8123, 9100, 6668, 8000, 8006, 8080, 3000, 9000, 8096),
 ) -> tuple[list[int], float | None]:
     """Quick concurrent TCP port probe for classification & ICMP fallback."""
     open_ports: list[int] = []
@@ -491,13 +491,13 @@ def _auto_classify(
     oui = mac[:8].lower() if len(mac) >= 8 else ""
 
     if 8123 in open_ports or "home assistant" in hl:
-        return "server", "Home Assistant", "Home Assistant"
+        return "vm" if oui == "bc:24:11" or (len(mac) >= 2 and mac[1] in "26ae") else "server", "Home Assistant", "Home Assistant"
     if 8006 in open_ports or "proxmox" in hl:
         return "server", "Proxmox Host", hostname or "Proxmox"
     if "openmediavault" in hl:
         return "server", "OpenMediaVault NAS", "OpenMediaVault"
-    if 9100 in open_ports or "brother" in hl:
-        return "server", http_title or "Network Printer", http_title or hostname or "Printer"
+    if 9100 in open_ports or any(k in hl for k in ("brother", "laserjet", "epson", "canon printer", "printer")):
+        return "printer", http_title or "Network Printer", http_title or hostname or "Printer"
     if 554 in open_ports or 8000 in open_ports or "app-webs" in hl or "ezipc" in hl:
         return "camera", "IP Camera", hostname or f"Camera .{ip.split('.')[-1]}"
     if 6668 in open_ports:
@@ -507,10 +507,17 @@ def _auto_classify(
         label = http_title or hostname or _OUI_MAP.get(oui, ("network", "Network AP"))[1]
         return "network", http_title or _OUI_MAP.get(oui, ("network", "Network Device"))[1], label
 
-    if any(k in hl for k in ("esp", "wled", "openbk", "tasmota", "shelly", "tuya", "lwip", "google-home", "lgwebos", "bobcat", "lorahub", "relay", "powermeter", "staircase", "clock")):
+    if any(k in hl for k in ("google-home", "lgwebos", "chromecast", "appletv", "roku", "firetv", "sonos", "echo")):
+        return "media", http_title or _OUI_MAP.get(oui, ("media", "Media / TV"))[1], hostname or http_title or "Media Device"
+    if any(k in hl for k in ("esp", "wled", "openbk", "tasmota", "shelly", "tuya", "lwip", "bobcat", "lorahub", "relay", "powermeter", "staircase", "clock")):
         return "iot", http_title or "Smart Home / IoT", http_title or hostname or ip
-    if any(k in hl for k in ("rustdesk", "meshcentral", "server", "nas", "docker", "ubuntu", "debian")):
-        return "server", "Server / VM", hostname or ip
+    if oui == "bc:24:11":
+        vm_name = http_title or hostname or f"VM / LXC .{ip.split('.')[-1]}"
+        return "vm", f"Proxmox VM · {http_title}" if http_title else "Proxmox VM / LXC", vm_name
+    if any(k in hl for k in ("rustdesk", "meshcentral", "portainer", "grafana", "jellyfin", "plex", "docker")):
+        return "vm", http_title or "Container / Service", http_title or hostname or ip
+    if any(k in hl for k in ("server", "nas", "ubuntu", "debian")):
+        return "server", "Server / Host", hostname or ip
 
     if oui in _OUI_MAP:
         cat, role = _OUI_MAP[oui]
@@ -548,7 +555,7 @@ def _resolve_ip_mode(
             return "static"
     if hw_dev.get("ip_mode") in ("static", "dhcp"):
         return hw_dev["ip_mode"]
-    if category in ("network", "server", "nvr", "camera"):
+    if category in ("network", "server", "vm", "printer", "nvr", "camera"):
         return "static"
     return "dhcp"
 
@@ -644,10 +651,11 @@ async def async_scan_network(
         async with fp_sem:
             ports, _ = await async_probe_ports(ip)
             srv, title = ("", "")
-            if 80 in ports:
-                srv, title = await async_grab_http_hint(session, ip, 80)
-            elif 8123 in ports:
-                srv, title = await async_grab_http_hint(session, ip, 8123)
+            for web_port in (80, 8123, 8080, 3000, 9000, 8096):
+                if web_port in ports:
+                    srv, title = await async_grab_http_hint(session, ip, web_port)
+                    if title or srv:
+                        break
             fingerprints[ip] = (ports, srv, title)
 
     await asyncio.gather(*[_fingerprint(ip) for ip in interesting_ips])
@@ -693,6 +701,26 @@ async def async_scan_network(
             dhcp_pool=dhcp_pool,
         )
 
+        auto_url = ""
+        if 8006 in ports:
+            auto_url = f"https://{ip}:8006"
+        elif 8123 in ports:
+            auto_url = f"http://{ip}:8123"
+        elif 80 in ports:
+            auto_url = f"http://{ip}"
+        elif 8080 in ports:
+            auto_url = f"http://{ip}:8080"
+        elif 3000 in ports:
+            auto_url = f"http://{ip}:3000"
+        elif 9000 in ports:
+            auto_url = f"http://{ip}:9000"
+        elif 8096 in ports:
+            auto_url = f"http://{ip}:8096"
+        elif 443 in ports:
+            auto_url = f"https://{ip}"
+        elif category in ("network", "server", "printer", "nvr", "camera"):
+            auto_url = f"http://{ip}"
+
         devices[ip] = {
             "ip": ip,
             "name": name,
@@ -703,9 +731,7 @@ async def async_scan_network(
             "parent_ip": stored.get("parent_ip", ""),
             "ip_mode": ip_mode,
             "channel": stored.get("channel") or nvr_cam.get("channel"),
-            "web_url": stored.get("web_url") or (
-                f"http://{ip}:8123" if 8123 in ports else (f"http://{ip}" if category in ("network", "server", "nvr", "camera") else "")
-            ),
+            "web_url": stored.get("web_url") or auto_url,
             "notes": stored.get("notes", ""),
             "pinned": bool(stored.get("pinned", False)),
             "managed": ip in stored_devices,
@@ -714,7 +740,7 @@ async def async_scan_network(
             "last_seen": now_iso if online else stored.get("last_seen"),
         }
 
-    # Auto-link devices sharing a proxy-ARP Wi-Fi bridge's MAC under that bridge
+    # 1. Auto-link devices sharing a proxy-ARP Wi-Fi bridge's MAC under that bridge
     mac_to_net_ip: dict[str, str] = {}
     for ip, dev in sorted(devices.items(), key=lambda kv: [int(x) for x in kv[0].split(".") if x.isdigit()]):
         if dev["category"] == "network" and dev["mac"] and ip != gateway_ip:
@@ -725,6 +751,22 @@ async def async_scan_network(
             bridge_ip = mac_to_net_ip[dev["mac"]]
             if bridge_ip != ip:
                 dev["parent_ip"] = bridge_ip
+
+    # 2. Auto-link Proxmox VMs / LXCs under the Proxmox Host
+    proxmox_ip = next(
+        (
+            ip
+            for ip, dev in devices.items()
+            if dev["category"] == "server" and "proxmox" in f"{dev['name']} {dev['role']}".lower()
+        ),
+        "",
+    )
+    if proxmox_ip:
+        for ip, dev in devices.items():
+            if ip == proxmox_ip or dev["parent_ip"]:
+                continue
+            if dev["category"] == "vm" or (dev["mac"] or "").startswith("bc:24:11"):
+                dev["parent_ip"] = proxmox_ip
 
     return {
         "last_scan": now_iso,

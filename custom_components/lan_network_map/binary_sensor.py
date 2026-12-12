@@ -79,9 +79,12 @@ class LanDeviceConnectivitySensor(CoordinatorEntity[LanNetworkMapCoordinator], B
         return {
             "network": "mdi:router-wireless",
             "server": "mdi:server",
+            "vm": "mdi:cube-outline",
+            "printer": "mdi:printer",
             "nvr": "mdi:video-box",
             "camera": "mdi:cctv",
             "iot": "mdi:chip",
+            "media": "mdi:television",
         }.get(cat, "mdi:laptop")
 
     @property

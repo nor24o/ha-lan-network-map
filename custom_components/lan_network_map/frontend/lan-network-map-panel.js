@@ -6,9 +6,12 @@
 const CATEGORY_META = {
   network: { label: "Network", color: "#0284c7", soft: "rgba(2,132,199,0.12)", icon: "📡" },
   server:  { label: "Servers", color: "#7c3aed", soft: "rgba(124,58,237,0.12)", icon: "🖥️" },
+  vm:      { label: "VMs/LXC", color: "#6366f1", soft: "rgba(99,102,241,0.12)", icon: "📦" },
+  printer: { label: "Printers", color: "#0d9488", soft: "rgba(13,148,136,0.12)", icon: "🖨️" },
   nvr:     { label: "NVR",     color: "#db2777", soft: "rgba(219,39,119,0.12)", icon: "📼" },
   camera:  { label: "Cameras", color: "#059669", soft: "rgba(5,150,105,0.12)", icon: "📷" },
   iot:     { label: "IoT",     color: "#d97706", soft: "rgba(217,119,6,0.12)", icon: "💡" },
+  media:   { label: "Media/TV", color: "#e11d48", soft: "rgba(225,29,72,0.12)", icon: "📺" },
   client:  { label: "Clients", color: "#475569", soft: "rgba(71,85,105,0.12)", icon: "📱" },
 };
 
@@ -326,7 +329,7 @@ class LanNetworkMapPanel extends HTMLElement {
       }
     }
 
-    const catOrder = { network: 0, server: 1, nvr: 2, camera: 3, iot: 4, client: 5 };
+    const catOrder = { network: 0, server: 1, vm: 2, printer: 3, nvr: 4, camera: 5, media: 6, iot: 7, client: 8 };
     const sortDevs = (arr) =>
       arr.sort((a, b) => (catOrder[a.category] ?? 9) - (catOrder[b.category] ?? 9) || IP_ORDER(a.ip, b.ip));
 
@@ -672,7 +675,7 @@ class LanNetworkMapPanel extends HTMLElement {
     const root = byIp.get(gwIp) || devices.find((d) => d.category === "network") || devices[0];
 
     const childrenMap = new Map();
-    const unparentedByCat = { network: [], server: [], nvr: [], camera: [], iot: [], client: [] };
+    const unparentedByCat = { network: [], server: [], vm: [], printer: [], nvr: [], camera: [], media: [], iot: [], client: [] };
     for (const d of devices) {
       if (d.ip === root.ip) continue;
       if (d.parent_ip && byIp.has(d.parent_ip) && d.parent_ip !== d.ip) {
@@ -689,8 +692,11 @@ class LanNetworkMapPanel extends HTMLElement {
       ...(childrenMap.get(root.ip) || []),
       ...unparentedByCat.network,
       ...unparentedByCat.server,
+      ...unparentedByCat.vm,
+      ...unparentedByCat.printer,
       ...unparentedByCat.nvr,
       ...unparentedByCat.camera,
+      ...unparentedByCat.media,
     ]);
 
     const mainTreeHtml = this._renderTreeNode(root, directMap, 0, visited);
@@ -740,7 +746,7 @@ class LanNetworkMapPanel extends HTMLElement {
 
   _renderDevicesTable() {
     const list = this._filteredDevices();
-    const cats = ["all", "network", "server", "nvr", "camera", "iot", "client"];
+    const cats = ["all", "network", "server", "vm", "printer", "nvr", "camera", "media", "iot", "client"];
     return `
       <div class="toolbar">
         <input class="search-input" type="search" placeholder="Search IP, name, hostname, MAC, role..." value="${esc(this._search)}" id="searchInput" />
@@ -862,7 +868,7 @@ class LanNetworkMapPanel extends HTMLElement {
   _renderEditModal() {
     const d = this._editDevice;
     if (!d) return "";
-    const parentChoices = this._allDevices().filter((x) => x.ip !== d.ip && ["network", "nvr", "server"].includes(x.category));
+    const parentChoices = this._allDevices().filter((x) => x.ip !== d.ip && ["network", "nvr", "server", "vm"].includes(x.category));
     return `
       <div class="modal-backdrop" id="editBackdrop">
         <div class="modal">
@@ -951,7 +957,7 @@ class LanNetworkMapPanel extends HTMLElement {
     const netOn = netDevs.filter((d) => d.online).length;
     const camDevs = devices.filter((d) => d.category === "camera");
     const camOn = camDevs.filter((d) => d.online).length;
-    const srvDevs = devices.filter((d) => d.category === "server" || d.category === "nvr");
+    const srvDevs = devices.filter((d) => ["server", "vm", "nvr", "printer"].includes(d.category));
     const srvOn = srvDevs.filter((d) => d.online).length;
     const freeCount = Math.max(0, 254 - total);
     const dhcp = this._state?.dhcp_pool;
