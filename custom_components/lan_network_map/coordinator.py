@@ -79,6 +79,7 @@ class LanNetworkMapCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         result = await async_scan_network(
             session=session,
             subnet_cidr=self.subnet,
+            gateway_ip=self.gateway,
             stored_devices=self.store.devices,
             auto_discover=bool(self._cfg(CONF_AUTO_DISCOVER, DEFAULT_AUTO_DISCOVER)),
             huawei_cfg=(hw_host, hw_user, hw_pass) if hw_host else None,
