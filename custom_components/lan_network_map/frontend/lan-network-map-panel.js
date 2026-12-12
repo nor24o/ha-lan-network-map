@@ -490,7 +490,7 @@ class LanNetworkMapPanel extends HTMLElement {
         const lat = d.latency_ms != null ? `${d.latency_ms}ms` : d.online ? "UP" : "OFF";
         const latColor = d.online ? "#059669" : "#dc2626";
         const latBg = d.online ? "rgba(16,185,129,0.14)" : "rgba(239,68,68,0.14)";
-        const subText = trunc(d.role || d.hostname || d.category, 26);
+        const subText = trunc(d.role || d.hostname || d.category, d.channel ? 18 : 26);
         const dataAttr = n.isCluster
           ? `data-cluster="${esc(n.clusterType)}"`
           : `data-node-ip="${esc(d.ip)}"`;

@@ -149,10 +149,37 @@ async def async_probe_ports(
     return sorted(open_ports), best_rtt
 
 
+_BAD_TITLES = {
+    "",
+    "index",
+    "error",
+    "401 unauthorized",
+    "403 forbidden",
+    "404 not found",
+    "unauthorized",
+    "forbidden",
+    "login incorrect",
+    "login",
+    "document error: unauthorized",
+    "waiting...",
+}
+
+
+def _clean_title(title: str) -> str:
+    t = re.sub(r"\s+", " ", title or "").strip()
+    tl = t.lower()
+    if tl in _BAD_TITLES or tl.startswith("401 ") or tl.startswith("403 ") or tl.startswith("404 "):
+        return ""
+    # Strip trailing " - LuCI" or " (build ...) - Info"
+    t = re.sub(r"\s*-\s*LuCI$", "", t, flags=re.IGNORECASE).strip()
+    t = re.sub(r"\s*\(build\s+\d+\)\s*-\s*Info$", "", t, flags=re.IGNORECASE).strip()
+    return t
+
+
 async def async_grab_http_hint(session: aiohttp.ClientSession, ip: str, port: int = 80) -> tuple[str, str]:
-    """Fetch HTTP Server header and <title> for light auto-identification."""
+    """Fetch HTTP Server header and clean <title> / auth realm for auto-identification."""
     try:
-        t = aiohttp.ClientTimeout(total=1.4)
+        t = aiohttp.ClientTimeout(total=1.5)
         async with session.get(f"http://{ip}:{port}/", timeout=t, allow_redirects=True) as resp:
             srv = resp.headers.get("Server", "").strip()
             realm = resp.headers.get("WWW-Authenticate", "").strip()
@@ -160,11 +187,21 @@ async def async_grab_http_hint(session: aiohttp.ClientSession, ip: str, port: in
             title = ""
             m = _TITLE_RE.search(body[:4096])
             if m:
-                title = re.sub(r"\s+", " ", m.group(1)).strip()
+                title = _clean_title(m.group(1))
             if not title and realm:
                 rm = re.search(r'realm="([^"]+)"', realm)
                 if rm:
-                    title = rm.group(1).strip()
+                    title = _clean_title(rm.group(1))
+            # OpenWrt LuCI title check if root redirected or returned blank
+            if not title and (port == 80) and ("luci" in body.lower() or "openwrt" in body.lower() or resp.status in (200, 403)):
+                try:
+                    async with session.get(f"http://{ip}/cgi-bin/luci/", timeout=t) as lr:
+                        lbody = await lr.text(errors="ignore")
+                        lm = _TITLE_RE.search(lbody[:4096])
+                        if lm:
+                            title = _clean_title(lm.group(1))
+                except Exception:
+                    pass
             return srv, title
     except Exception:
         return "", ""

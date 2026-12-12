@@ -2,7 +2,7 @@
 
 DOMAIN = "lan_network_map"
 NAME = "LAN Network Map"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 PANEL_URL_PATH = "lan-network-map"
 PANEL_TITLE = "Network Map"
