@@ -8,6 +8,7 @@ import ipaddress
 import logging
 import os
 import re
+import socket
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,6 +17,10 @@ from typing import Any
 import aiohttp
 
 _LOGGER = logging.getLogger(__name__)
+
+# 15-minute in-memory fingerprint cache so background polls don't port-scan every minute
+_FP_CACHE: dict[str, tuple[float, list[int], str, str]] = {}
+_FP_TTL_SECONDS = 900.0
 
 _PING_RTT_RE = re.compile(r"time[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*ms", re.IGNORECASE)
 _USER_DEV_RE = re.compile(
@@ -147,6 +152,99 @@ async def async_ping_host(ip: str, timeout: float = 1.0) -> tuple[bool, float | 
     except Exception:
         pass
     return False, None
+
+
+async def async_ping_burst(ip: str, count: int = 5) -> dict[str, Any]:
+    """On-demand multi-packet ping test (only runs when user clicks Ping Test)."""
+    samples: list[float | None] = []
+    for _ in range(max(1, min(count, 10))):
+        ok, rtt = await async_ping_host(ip, timeout=1.0)
+        samples.append(rtt if ok else None)
+    ok_vals = [x for x in samples if x is not None]
+    loss = round((len(samples) - len(ok_vals)) / len(samples) * 100, 1)
+    return {
+        "ip": ip,
+        "sent": len(samples),
+        "received": len(ok_vals),
+        "loss_pct": loss,
+        "min_ms": min(ok_vals) if ok_vals else None,
+        "avg_ms": round(sum(ok_vals) / len(ok_vals), 1) if ok_vals else None,
+        "max_ms": max(ok_vals) if ok_vals else None,
+        "samples": samples,
+    }
+
+
+def send_wake_on_lan(mac: str) -> bool:
+    """Send a Wake-on-LAN magic packet over UDP broadcast port 9 (zero dependencies)."""
+    clean = re.sub(r"[^0-9a-fA-F]", "", mac or "")
+    if len(clean) != 12:
+        return False
+    packet = bytes.fromhex("FF" * 6 + clean * 16)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.sendto(packet, ("255.255.255.255", 9))
+    return True
+
+
+async def async_fetch_nvr_snapshot(
+    session: aiohttp.ClientSession,
+    host: str,
+    username: str,
+    password: str,
+    channel: int,
+) -> bytes | None:
+    """On-demand single JPEG snapshot fetch from Dahua NVR (never polled in background)."""
+    if not host or not username or not password:
+        return None
+    url = f"http://{host}/cgi-bin/snapshot.cgi?channel={int(channel)}"
+    t = aiohttp.ClientTimeout(total=6)
+    try:
+        async with session.get(url, timeout=t) as r1:
+            if r1.status == 200:
+                return await r1.read()
+            if r1.status != 401:
+                return None
+            www = r1.headers.get("WWW-Authenticate", "")
+            if not www.lower().startswith("digest"):
+                return None
+
+        def _extract(key: str) -> str:
+            m = re.search(rf'{key}="([^"]+)"', www)
+            if m:
+                return m.group(1)
+            m2 = re.search(rf"{key}=([^,\s]+)", www)
+            return m2.group(1) if m2 else ""
+
+        realm = _extract("realm")
+        nonce = _extract("nonce")
+        qop = _extract("qop")
+        opaque = _extract("opaque")
+        uri = f"/cgi-bin/snapshot.cgi?channel={int(channel)}"
+        ha1 = hashlib.md5(f"{username}:{realm}:{password}".encode()).hexdigest()
+        ha2 = hashlib.md5(f"GET:{uri}".encode()).hexdigest()
+        cnonce = hashlib.md5(str(time.time()).encode()).hexdigest()[:16]
+        nc = "00000001"
+        if qop:
+            qop_val = "auth" if "auth" in qop else qop.split(",")[0]
+            resp_hash = hashlib.md5(f"{ha1}:{nonce}:{nc}:{cnonce}:{qop_val}:{ha2}".encode()).hexdigest()
+            auth = (
+                f'Digest username="{username}", realm="{realm}", nonce="{nonce}", '
+                f'uri="{uri}", qop={qop_val}, nc={nc}, cnonce="{cnonce}", response="{resp_hash}"'
+            )
+        else:
+            resp_hash = hashlib.md5(f"{ha1}:{nonce}:{ha2}".encode()).hexdigest()
+            auth = f'Digest username="{username}", realm="{realm}", nonce="{nonce}", uri="{uri}", response="{resp_hash}"'
+        if opaque:
+            auth += f', opaque="{opaque}"'
+
+        async with session.get(url, headers={"Authorization": auth}, timeout=t) as r2:
+            if r2.status == 200:
+                data = await r2.read()
+                if len(data) > 500:
+                    return data
+    except Exception as err:
+        _LOGGER.debug("NVR snapshot ch %s failed: %s", channel, err)
+    return None
 
 
 async def async_probe_ports(
@@ -568,8 +666,8 @@ def _auto_classify(
         return "vm" if oui == "bc:24:11" or (len(mac) >= 2 and mac[1] in "26ae") else "server", "Home Assistant", "Home Assistant"
     if 8006 in open_ports or "proxmox" in hl:
         return "server", "Proxmox Host", hostname or "Proxmox"
-    if "openmediavault" in hl:
-        return "server", "OpenMediaVault NAS", "OpenMediaVault"
+    if any(k in hl for k in ("openmediavault", "synology", "truenas", "qnap", "unraid")):
+        return "nas", http_title or "NAS / Storage", http_title or hostname or "NAS"
     if 21116 in open_ports or "rustdesk" in hl:
         return "vm" if oui == "bc:24:11" else "server", "RustDesk Server", hostname or "RustDesk Server"
     if 53 in open_ports and (3000 in open_ports or 80 in open_ports or 443 in open_ports):
@@ -583,7 +681,11 @@ def _auto_classify(
     if 6668 in open_ports:
         return "iot", "Tuya Local IoT", hostname or f"Tuya .{ip.split('.')[-1]}"
 
-    if any(k in hl for k in ("cisco-ios", "cisco ap", "dd-wrt", "ddwrt", "openwrt", "luci", "tp-link", "wr841", "rt-ac", "deco", "padavan", "router webserver", "ap-link")):
+    if any(k in hl for k in ("ap-link", "rt-ac", "openwrt", "padavan", "bridge", "repeater")) or oui in ("b0:6e:bf", "2c:56:dc"):
+        label = http_title or hostname or _OUI_MAP.get(oui, ("bridge", "Wi-Fi Bridge"))[1]
+        return "bridge", http_title or "Wi-Fi Bridge / Repeater", label
+
+    if any(k in hl for k in ("cisco-ios", "cisco ap", "dd-wrt", "ddwrt", "luci", "tp-link", "wr841", "deco", "router webserver")):
         label = http_title or hostname or _OUI_MAP.get(oui, ("network", "Network AP"))[1]
         return "network", http_title or _OUI_MAP.get(oui, ("network", "Network Device"))[1], label
 
@@ -594,8 +696,12 @@ def _auto_classify(
     if oui == "bc:24:11":
         vm_name = http_title or hostname or f"VM / LXC .{ip.split('.')[-1]}"
         return "vm", f"Proxmox VM · {http_title}" if http_title else "Proxmox VM / LXC", vm_name
-    if any(k in hl for k in ("rustdesk", "meshcentral", "portainer", "grafana", "jellyfin", "plex", "docker")):
+    if any(k in hl for k in ("meshcentral", "portainer", "grafana", "jellyfin", "plex", "docker")):
         return "vm", http_title or "Container / Service", http_title or hostname or ip
+    if any(k in hl for k in ("msft", "desktop-", "win-", "laptop", "macbook")) or oui in ("58:ce:2a", "34:02:86"):
+        return "pc", "PC / Workstation", hostname or f"PC .{ip.split('.')[-1]}"
+    if any(k in hl for k in ("android-dhcp", "iphone", "ipad", "s23", "s20", "poco", "moto-", "galaxy", "pixel", "redmi")):
+        return "phone", "Mobile / Phone", hostname or f"Phone .{ip.split('.')[-1]}"
     if any(k in hl for k in ("server", "nas", "ubuntu", "debian")):
         return "server", "Server / Host", hostname or ip
 
@@ -635,7 +741,7 @@ def _resolve_ip_mode(
             return "static"
     if hw_dev.get("ip_mode") in ("static", "dhcp"):
         return hw_dev["ip_mode"]
-    if category in ("network", "server", "vm", "printer", "nvr", "camera"):
+    if category in ("network", "bridge", "server", "nas", "vm", "printer", "nvr", "camera"):
         return "static"
     return "dhcp"
 
@@ -649,6 +755,7 @@ async def async_scan_network(
     huawei_cfg: tuple[str, str, str] | None = None,
     nvr_cfg: tuple[str, str, str] | None = None,
     proxmox_cfg: tuple[str, str, str] | None = None,
+    force_fingerprint: bool = False,
 ) -> dict[str, Any]:
     """Run a full async LAN scan with auto-classification and proxy-ARP / Proxmox hierarchy."""
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -726,13 +833,19 @@ async def async_scan_network(
         | {ip for ip, (on, _) in live_map.items() if on}
     )
 
-    fp_sem = asyncio.Semaphore(24)
+    fp_sem = asyncio.Semaphore(16)
     fingerprints: dict[str, tuple[list[int], str, str]] = {}
+    now_mono = time.monotonic()
 
     async def _fingerprint(ip: str) -> None:
-        if ip in stored_devices:
-            return
         if not live_map.get(ip, (False, None))[0]:
+            cached = _FP_CACHE.get(ip)
+            if cached:
+                fingerprints[ip] = (cached[1], cached[2], cached[3])
+            return
+        cached = _FP_CACHE.get(ip)
+        if cached and not force_fingerprint and (now_mono - cached[0]) < _FP_TTL_SECONDS:
+            fingerprints[ip] = (cached[1], cached[2], cached[3])
             return
         async with fp_sem:
             ports, _ = await async_probe_ports(ip)
@@ -745,6 +858,7 @@ async def async_scan_network(
                     if t_try:
                         title = t_try
                         break
+            _FP_CACHE[ip] = (now_mono, ports, srv, title)
             fingerprints[ip] = (ports, srv, title)
 
     await asyncio.gather(*[_fingerprint(ip) for ip in interesting_ips])
@@ -835,8 +949,10 @@ async def async_scan_network(
             "category": category,
             "role": role,
             "parent_ip": stored.get("parent_ip", ""),
+            "group_id": stored.get("group_id", ""),
             "ip_mode": ip_mode,
             "channel": stored.get("channel") or nvr_cam.get("channel"),
+            "open_ports": ports,
             "web_url": stored.get("web_url") or auto_url,
             "notes": stored.get("notes", ""),
             "pinned": bool(stored.get("pinned", False)),
@@ -849,7 +965,7 @@ async def async_scan_network(
     # 1. Auto-link devices sharing a proxy-ARP Wi-Fi bridge's MAC under that bridge
     mac_to_net_ip: dict[str, str] = {}
     for ip, dev in sorted(devices.items(), key=lambda kv: [int(x) for x in kv[0].split(".") if x.isdigit()]):
-        if dev["category"] == "network" and dev["mac"] and ip != gateway_ip:
+        if dev["category"] in ("network", "bridge") and dev["mac"] and ip != gateway_ip:
             mac_to_net_ip.setdefault(dev["mac"], ip)
 
     for ip, dev in devices.items():

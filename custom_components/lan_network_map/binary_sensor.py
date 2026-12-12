@@ -33,7 +33,7 @@ async def async_setup_entry(
         for ip, dev in devices.items():
             if ip in tracked:
                 continue
-            if dev.get("pinned") or dev.get("category") in ("network", "server", "nvr", "camera"):
+            if dev.get("pinned") or dev.get("category") in ("network", "bridge", "server", "nas", "nvr", "camera"):
                 tracked.add(ip)
                 new_entities.append(LanDeviceConnectivitySensor(coordinator, entry.entry_id, ip))
         if new_entities:
@@ -78,13 +78,17 @@ class LanDeviceConnectivitySensor(CoordinatorEntity[LanNetworkMapCoordinator], B
         cat = self._dev().get("category", "client")
         return {
             "network": "mdi:router-wireless",
+            "bridge": "mdi:bridge",
             "server": "mdi:server",
+            "nas": "mdi:nas",
             "vm": "mdi:cube-outline",
             "printer": "mdi:printer",
             "nvr": "mdi:video-box",
             "camera": "mdi:cctv",
             "iot": "mdi:chip",
             "media": "mdi:television",
+            "pc": "mdi:desktop-tower-monitor",
+            "phone": "mdi:cellphone",
         }.get(cat, "mdi:laptop")
 
     @property

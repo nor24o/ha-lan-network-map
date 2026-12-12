@@ -2,7 +2,7 @@
 
 DOMAIN = "lan_network_map"
 NAME = "LAN Network Map"
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 
 PANEL_URL_PATH = "lan-network-map"
 PANEL_TITLE = "Network Map"
@@ -36,15 +36,26 @@ DEFAULT_AUTO_DISCOVER = True
 
 CATEGORIES = (
     "network",
+    "bridge",
     "server",
+    "nas",
     "vm",
     "printer",
     "nvr",
     "camera",
     "iot",
     "media",
+    "pc",
+    "phone",
     "client",
 )
+
+DEFAULT_GROUPS = [
+    {"id": "house", "name": "House", "color": "#0284c7"},
+    {"id": "rack", "name": "Server Rack", "color": "#7c3aed"},
+    {"id": "yard", "name": "Yard / Outdoor", "color": "#059669"},
+    {"id": "barn", "name": "Barn / Outbuilding", "color": "#d97706"},
+]
 
 DEFAULT_ZONES = [
     {"id": "network", "name": "Network Gear", "start": 1, "end": 15, "color": "#0ea5e9"},

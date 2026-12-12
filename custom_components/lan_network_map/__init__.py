@@ -4,10 +4,14 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+from aiohttp import web
+
 from homeassistant.components import frontend, panel_custom
+from homeassistant.components.http import HomeAssistantView
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import (
     DOMAIN,
@@ -18,6 +22,7 @@ from .const import (
     VERSION,
 )
 from .coordinator import LanNetworkMapCoordinator
+from .scanner import async_fetch_nvr_snapshot
 from .storage import TopologyStore
 from .websocket_api import async_register_websocket_commands
 
@@ -26,9 +31,42 @@ _LOGGER = logging.getLogger(__name__)
 PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BINARY_SENSOR]
 
 
+class NvrSnapshotProxyView(HomeAssistantView):
+    """On-demand NVR JPEG snapshot proxy (only fetches when user clicks Preview)."""
+
+    url = "/api/lan_network_map/snapshot/{channel}"
+    name = "api:lan_network_map:snapshot"
+    requires_auth = True
+
+    async def get(self, request: web.Request, channel: str) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        coord: LanNetworkMapCoordinator | None = hass.data.get(DOMAIN, {}).get("coordinator")
+        if coord is None or not channel.isdigit():
+            return web.Response(status=404, text="Not available")
+
+        host, user, pw = coord.nvr_config
+        if not (host and user and pw):
+            return web.Response(status=404, text="NVR not configured")
+
+        session = async_get_clientsession(hass)
+        img = await async_fetch_nvr_snapshot(session, host, user, pw, int(channel))
+        if not img:
+            return web.Response(status=502, text="Snapshot unavailable")
+
+        return web.Response(
+            body=img,
+            content_type="image/jpeg",
+            headers={"Cache-Control": "no-store"},
+        )
+
+
 async def _async_register_frontend(hass: HomeAssistant) -> None:
-    """Register the static JS bundle and custom sidebar panel once."""
+    """Register the static JS bundle, HTTP snapshot view, and custom sidebar panel once."""
     domain_data = hass.data.setdefault(DOMAIN, {})
+    if not domain_data.get("http_view_registered"):
+        hass.http.register_view(NvrSnapshotProxyView())
+        domain_data["http_view_registered"] = True
+
     if domain_data.get("panel_registered"):
         return
 
