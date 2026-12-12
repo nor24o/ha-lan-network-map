@@ -1,0 +1,12 @@
+{
+  "domain": "lan_network_map",
+  "name": "LAN Network Map",
+  "codeowners": ["@nor24o"],
+  "config_flow": true,
+  "dependencies": ["frontend", "http", "panel_custom"],
+  "documentation": "https://github.com/nor24o/ha-lan-network-map",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/nor24o/ha-lan-network-map/issues",
+  "requirements": [],
+  "version": "1.0.0"
+}

@@ -1,0 +1,97 @@
+"""DataUpdateCoordinator for LAN Network Map."""
+from __future__ import annotations
+
+from datetime import timedelta
+import logging
+from typing import Any
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+
+from .const import (
+    CONF_AUTO_DISCOVER,
+    CONF_GATEWAY,
+    CONF_HUAWEI_HOST,
+    CONF_HUAWEI_PASS,
+    CONF_HUAWEI_USER,
+    CONF_NVR_HOST,
+    CONF_NVR_PASS,
+    CONF_NVR_USER,
+    CONF_SCAN_INTERVAL,
+    CONF_SUBNET,
+    DEFAULT_AUTO_DISCOVER,
+    DEFAULT_GATEWAY,
+    DEFAULT_SCAN_INTERVAL,
+    DEFAULT_SUBNET,
+    DOMAIN,
+)
+from .scanner import async_scan_network
+from .storage import TopologyStore
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class LanNetworkMapCoordinator(DataUpdateCoordinator[dict[str, Any]]):
+    """Coordinate LAN scans, topology merging, and live telemetry."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        store: TopologyStore,
+    ) -> None:
+        self.entry = entry
+        self.store = store
+        self._last_seen_cache: dict[str, str] = {}
+
+        interval = int(self._cfg(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL))
+        super().__init__(
+            hass,
+            _LOGGER,
+            name=DOMAIN,
+            update_interval=timedelta(seconds=max(15, interval)),
+        )
+
+    def _cfg(self, key: str, default: Any = "") -> Any:
+        if key in self.entry.options:
+            return self.entry.options[key]
+        return self.entry.data.get(key, default)
+
+    @property
+    def subnet(self) -> str:
+        return str(self._cfg(CONF_SUBNET, DEFAULT_SUBNET))
+
+    @property
+    def gateway(self) -> str:
+        return str(self._cfg(CONF_GATEWAY, DEFAULT_GATEWAY))
+
+    async def _async_update_data(self) -> dict[str, Any]:
+        session = async_get_clientsession(self.hass)
+        hw_host = str(self._cfg(CONF_HUAWEI_HOST, "")).strip()
+        hw_user = str(self._cfg(CONF_HUAWEI_USER, "")).strip()
+        hw_pass = str(self._cfg(CONF_HUAWEI_PASS, "")).strip()
+        nvr_host = str(self._cfg(CONF_NVR_HOST, "")).strip()
+        nvr_user = str(self._cfg(CONF_NVR_USER, "")).strip()
+        nvr_pass = str(self._cfg(CONF_NVR_PASS, "")).strip()
+
+        result = await async_scan_network(
+            session=session,
+            subnet_cidr=self.subnet,
+            stored_devices=self.store.devices,
+            auto_discover=bool(self._cfg(CONF_AUTO_DISCOVER, DEFAULT_AUTO_DISCOVER)),
+            huawei_cfg=(hw_host, hw_user, hw_pass) if hw_host else None,
+            nvr_cfg=(nvr_host, nvr_user, nvr_pass) if nvr_host else None,
+        )
+
+        # Preserve last_seen across polls when a device temporarily drops offline
+        for ip, dev in result["devices"].items():
+            if dev["online"] and dev.get("last_seen"):
+                self._last_seen_cache[ip] = dev["last_seen"]
+            elif ip in self._last_seen_cache:
+                dev["last_seen"] = self._last_seen_cache[ip]
+
+        result["gateway"] = self.gateway
+        result["zones"] = self.store.zones
+        return result

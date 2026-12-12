@@ -1,0 +1,44 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up LAN Network Map",
+        "description": "Configure your subnet and optional router/NVR credentials for richer live discovery.",
+        "data": {
+          "subnet": "Subnet CIDR (e.g. 192.168.100.0/24)",
+          "gateway": "Main Gateway IP",
+          "scan_interval": "Scan Interval (seconds)",
+          "auto_discover": "Auto-discover active subnet IPs",
+          "huawei_host": "Optional: Huawei ONT IP (e.g. 192.168.100.1)",
+          "huawei_user": "Optional: Huawei ONT Username",
+          "huawei_pass": "Optional: Huawei ONT Password",
+          "nvr_host": "Optional: Dahua NVR IP (e.g. 192.168.100.100)",
+          "nvr_user": "Optional: Dahua NVR Username",
+          "nvr_pass": "Optional: Dahua NVR Password"
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "LAN Network Map is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "LAN Network Map Options",
+        "data": {
+          "subnet": "Subnet CIDR",
+          "gateway": "Main Gateway IP",
+          "scan_interval": "Scan Interval (seconds)",
+          "auto_discover": "Auto-discover active subnet IPs",
+          "huawei_host": "Optional: Huawei ONT IP",
+          "huawei_user": "Optional: Huawei ONT Username",
+          "huawei_pass": "Optional: Huawei ONT Password",
+          "nvr_host": "Optional: Dahua NVR IP",
+          "nvr_user": "Optional: Dahua NVR Username",
+          "nvr_pass": "Optional: Dahua NVR Password"
+        }
+      }
+    }
+  }
+}
