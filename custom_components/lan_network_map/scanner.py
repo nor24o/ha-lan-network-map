@@ -151,7 +151,7 @@ async def async_ping_host(ip: str, timeout: float = 1.0) -> tuple[bool, float | 
 
 async def async_probe_ports(
     ip: str,
-    ports: tuple[int, ...] = (80, 443, 554, 22, 8123, 9100, 6668, 8000, 8006, 8080, 3000, 9000, 8096),
+    ports: tuple[int, ...] = (53, 80, 81, 443, 554, 22, 8123, 9100, 6668, 8000, 8006, 8080, 3000, 9000, 8096, 21116),
 ) -> tuple[list[int], float | None]:
     """Quick concurrent TCP port probe for classification & ICMP fallback."""
     open_ports: list[int] = []
@@ -466,6 +466,80 @@ async def async_poll_dahua_nvr(
     return result
 
 
+async def async_poll_proxmox(
+    host: str,
+    token_id: str,
+    token_secret: str,
+) -> dict[str, Any]:
+    """Poll Proxmox VE API for VM & LXC names, VMIDs, MACs, and IPs."""
+    result: dict[str, Any] = {"ok": False, "by_mac": {}, "by_ip": {}, "host_ip": ""}
+    if not host or not token_id or not token_secret:
+        return result
+
+    host_clean = host.replace("https://", "").replace("http://", "").strip("/")
+    host_ip = host_clean.split(":")[0]
+    base = f"https://{host_clean}" if ":" in host_clean else f"https://{host_clean}:8006"
+    result["host_ip"] = host_ip
+    headers = {"Authorization": f"PVEAPIToken={token_id}={token_secret}"}
+    timeout = aiohttp.ClientTimeout(total=8)
+
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as pve_sess:
+            async with pve_sess.get(
+                f"{base}/api2/json/cluster/resources?type=vm",
+                headers=headers,
+                ssl=False,
+            ) as r:
+                if r.status != 200:
+                    _LOGGER.debug("Proxmox poll HTTP %s for %s", r.status, base)
+                    return result
+                payload = await r.json()
+
+            vms = payload.get("data", []) if isinstance(payload, dict) else []
+            mac_re = re.compile(r"([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})")
+            ip_re = re.compile(r"\bip=([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)")
+
+            async def _fetch_guest(vm: dict[str, Any]) -> None:
+                node = vm.get("node")
+                vmid = vm.get("vmid")
+                vtype = vm.get("type")  # "lxc" or "qemu"
+                vname = str(vm.get("name") or f"{vtype}-{vmid}")
+                vstatus = str(vm.get("status") or "unknown")
+                if not node or not vmid or vtype not in ("lxc", "qemu"):
+                    return
+                entry = {
+                    "vmid": vmid,
+                    "name": vname,
+                    "type": vtype.upper(),
+                    "status": vstatus,
+                    "node": node,
+                }
+                try:
+                    async with pve_sess.get(
+                        f"{base}/api2/json/nodes/{node}/{vtype}/{vmid}/config",
+                        headers=headers,
+                        ssl=False,
+                    ) as cr:
+                        if cr.status == 200:
+                            cfg = (await cr.json()).get("data", {})
+                            for k, val in cfg.items():
+                                if not k.startswith("net") or not isinstance(val, str):
+                                    continue
+                                for mm in mac_re.findall(val):
+                                    result["by_mac"][mm.lower()] = entry
+                                for im in ip_re.findall(val):
+                                    result["by_ip"][im] = entry
+                except Exception:
+                    pass
+
+            await asyncio.gather(*[_fetch_guest(vm) for vm in vms])
+            result["ok"] = True
+    except Exception as err:
+        _LOGGER.debug("Proxmox poll failed (%s): %s", host, err)
+
+    return result
+
+
 def _auto_classify(
     ip: str,
     gateway_ip: str,
@@ -496,6 +570,12 @@ def _auto_classify(
         return "server", "Proxmox Host", hostname or "Proxmox"
     if "openmediavault" in hl:
         return "server", "OpenMediaVault NAS", "OpenMediaVault"
+    if 21116 in open_ports or "rustdesk" in hl:
+        return "vm" if oui == "bc:24:11" else "server", "RustDesk Server", hostname or "RustDesk Server"
+    if 53 in open_ports and (3000 in open_ports or 80 in open_ports or 443 in open_ports):
+        return "vm" if oui == "bc:24:11" else "server", http_title or "DNS / AdGuard Home", http_title or hostname or "AdGuard / DNS"
+    if 81 in open_ports and ("nginx" in hl or "proxy" in hl or oui == "bc:24:11"):
+        return "vm" if oui == "bc:24:11" else "server", http_title or "Nginx Proxy Manager", http_title or hostname or f"Proxy .{ip.split('.')[-1]}"
     if 9100 in open_ports or any(k in hl for k in ("brother", "laserjet", "epson", "canon printer", "printer")):
         return "printer", http_title or "Network Printer", http_title or hostname or "Printer"
     if 554 in open_ports or 8000 in open_ports or "app-webs" in hl or "ezipc" in hl:
@@ -568,8 +648,9 @@ async def async_scan_network(
     auto_discover: bool = True,
     huawei_cfg: tuple[str, str, str] | None = None,
     nvr_cfg: tuple[str, str, str] | None = None,
+    proxmox_cfg: tuple[str, str, str] | None = None,
 ) -> dict[str, Any]:
-    """Run a full async LAN scan with auto-classification and proxy-ARP bridge detection."""
+    """Run a full async LAN scan with auto-classification and proxy-ARP / Proxmox hierarchy."""
     now_iso = datetime.now(timezone.utc).isoformat()
     nvr_host = nvr_cfg[0] if nvr_cfg else ""
 
@@ -583,7 +664,12 @@ async def async_scan_network(
         if nvr_cfg and all(nvr_cfg)
         else asyncio.sleep(0, result={"ok": False, "channels": {}, "by_ip": {}})
     )
-    hw_data, nvr_data = await asyncio.gather(hw_task, nvr_task)
+    pve_task = (
+        async_poll_proxmox(*proxmox_cfg)
+        if proxmox_cfg and all(proxmox_cfg)
+        else asyncio.sleep(0, result={"ok": False, "by_mac": {}, "by_ip": {}, "host_ip": ""})
+    )
+    hw_data, nvr_data, pve_data = await asyncio.gather(hw_task, nvr_task, pve_task)
 
     # Filter out ancient offline dynamic DHCP entries from Huawei's historical cache
     active_hw_ips = {
@@ -612,7 +698,7 @@ async def async_scan_network(
         except ValueError:
             pass
 
-    sem = asyncio.Semaphore(48)
+    sem = asyncio.Semaphore(24)
 
     async def _probe(ip: str) -> tuple[str, bool, float | None]:
         async with sem:
@@ -651,10 +737,13 @@ async def async_scan_network(
         async with fp_sem:
             ports, _ = await async_probe_ports(ip)
             srv, title = ("", "")
-            for web_port in (80, 8123, 8080, 3000, 9000, 8096):
+            for web_port in (81, 3000, 8123, 8080, 9000, 8096, 80):
                 if web_port in ports:
-                    srv, title = await async_grab_http_hint(session, ip, web_port)
-                    if title or srv:
+                    s_try, t_try = await async_grab_http_hint(session, ip, web_port)
+                    if not srv and s_try:
+                        srv = s_try
+                    if t_try:
+                        title = t_try
                         break
             fingerprints[ip] = (ports, srv, title)
 
@@ -687,9 +776,22 @@ async def async_scan_network(
             http_title=title,
         )
 
-        category = stored.get("category") or auto_cat
-        name = stored.get("name") or (nvr_cam.get("name") if nvr_cam else "") or auto_name or hostname or ip
-        role = stored.get("role") or auto_role
+        pve_guest = pve_data.get("by_mac", {}).get(mac) or pve_data.get("by_ip", {}).get(ip)
+
+        category = stored.get("category") or ("vm" if pve_guest else auto_cat)
+        name = (
+            stored.get("name")
+            or (nvr_cam.get("name") if nvr_cam else "")
+            or (pve_guest.get("name") if pve_guest else "")
+            or auto_name
+            or hostname
+            or ip
+        )
+        role = stored.get("role") or (
+            f"{pve_guest['type']} {pve_guest['vmid']} · {pve_guest['status']}"
+            if pve_guest
+            else auto_role
+        )
         ip_mode = _resolve_ip_mode(
             ip=ip,
             gateway_ip=gateway_ip,
@@ -706,6 +808,10 @@ async def async_scan_network(
             auto_url = f"https://{ip}:8006"
         elif 8123 in ports:
             auto_url = f"http://{ip}:8123"
+        elif 81 in ports:
+            auto_url = f"http://{ip}:81"
+        elif 3000 in ports:
+            auto_url = f"http://{ip}:3000"
         elif 80 in ports:
             auto_url = f"http://{ip}"
         elif 8080 in ports:
@@ -753,7 +859,7 @@ async def async_scan_network(
                 dev["parent_ip"] = bridge_ip
 
     # 2. Auto-link Proxmox VMs / LXCs under the Proxmox Host
-    proxmox_ip = next(
+    proxmox_ip = pve_data.get("host_ip") or next(
         (
             ip
             for ip, dev in devices.items()
@@ -761,7 +867,7 @@ async def async_scan_network(
         ),
         "",
     )
-    if proxmox_ip:
+    if proxmox_ip and proxmox_ip in devices:
         for ip, dev in devices.items():
             if ip == proxmox_ip or dev["parent_ip"]:
                 continue
@@ -776,5 +882,6 @@ async def async_scan_network(
         "reservations": reservations,
         "huawei_ok": hw_data.get("ok", False),
         "nvr_ok": nvr_data.get("ok", False),
+        "proxmox_ok": pve_data.get("ok", False),
         "nvr_channels": nvr_data.get("channels", {}),
     }

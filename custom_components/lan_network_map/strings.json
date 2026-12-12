@@ -14,7 +14,10 @@
           "huawei_pass": "Optional: Huawei ONT Password",
           "nvr_host": "Optional: Dahua NVR IP (e.g. 192.168.100.100)",
           "nvr_user": "Optional: Dahua NVR Username",
-          "nvr_pass": "Optional: Dahua NVR Password"
+          "nvr_pass": "Optional: Dahua NVR Password",
+          "proxmox_host": "Optional: Proxmox VE Host (e.g. 192.168.100.17)",
+          "proxmox_token_id": "Optional: Proxmox API Token ID (e.g. root@pam!netmap)",
+          "proxmox_token_secret": "Optional: Proxmox API Token Secret"
         }
       }
     },
@@ -36,7 +39,10 @@
           "huawei_pass": "Optional: Huawei ONT Password",
           "nvr_host": "Optional: Dahua NVR IP",
           "nvr_user": "Optional: Dahua NVR Username",
-          "nvr_pass": "Optional: Dahua NVR Password"
+          "nvr_pass": "Optional: Dahua NVR Password",
+          "proxmox_host": "Optional: Proxmox VE Host (e.g. 192.168.100.17)",
+          "proxmox_token_id": "Optional: Proxmox API Token ID (e.g. root@pam!netmap)",
+          "proxmox_token_secret": "Optional: Proxmox API Token Secret"
         }
       }
     }

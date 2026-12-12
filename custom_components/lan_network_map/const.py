@@ -2,7 +2,7 @@
 
 DOMAIN = "lan_network_map"
 NAME = "LAN Network Map"
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 
 PANEL_URL_PATH = "lan-network-map"
 PANEL_TITLE = "Network Map"
@@ -24,6 +24,10 @@ CONF_HUAWEI_PASS = "huawei_pass"
 CONF_NVR_HOST = "nvr_host"
 CONF_NVR_USER = "nvr_user"
 CONF_NVR_PASS = "nvr_pass"
+
+CONF_PROXMOX_HOST = "proxmox_host"
+CONF_PROXMOX_TOKEN_ID = "proxmox_token_id"
+CONF_PROXMOX_TOKEN_SECRET = "proxmox_token_secret"
 
 DEFAULT_SUBNET = "192.168.100.0/24"
 DEFAULT_GATEWAY = "192.168.100.1"

@@ -19,6 +19,9 @@ from .const import (
     CONF_NVR_HOST,
     CONF_NVR_PASS,
     CONF_NVR_USER,
+    CONF_PROXMOX_HOST,
+    CONF_PROXMOX_TOKEN_ID,
+    CONF_PROXMOX_TOKEN_SECRET,
     CONF_SCAN_INTERVAL,
     CONF_SUBNET,
     DEFAULT_AUTO_DISCOVER,
@@ -75,6 +78,9 @@ class LanNetworkMapCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         nvr_host = str(self._cfg(CONF_NVR_HOST, "")).strip()
         nvr_user = str(self._cfg(CONF_NVR_USER, "")).strip()
         nvr_pass = str(self._cfg(CONF_NVR_PASS, "")).strip()
+        pve_host = str(self._cfg(CONF_PROXMOX_HOST, "")).strip()
+        pve_tok_id = str(self._cfg(CONF_PROXMOX_TOKEN_ID, "")).strip()
+        pve_tok_sec = str(self._cfg(CONF_PROXMOX_TOKEN_SECRET, "")).strip()
 
         result = await async_scan_network(
             session=session,
@@ -84,6 +90,7 @@ class LanNetworkMapCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             auto_discover=bool(self._cfg(CONF_AUTO_DISCOVER, DEFAULT_AUTO_DISCOVER)),
             huawei_cfg=(hw_host, hw_user, hw_pass) if hw_host else None,
             nvr_cfg=(nvr_host, nvr_user, nvr_pass) if nvr_host else None,
+            proxmox_cfg=(pve_host, pve_tok_id, pve_tok_sec) if pve_host else None,
         )
 
         # Preserve last_seen across polls when a device temporarily drops offline

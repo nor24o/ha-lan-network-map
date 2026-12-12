@@ -1217,6 +1217,7 @@ class LanNetworkMapPanel extends HTMLElement {
                 ${Object.keys(this._state?.reservations || {}).length ? `<span class="badge-soft">${Object.keys(this._state.reservations).length} reserved</span>` : ""}
                 ${this._state?.huawei_ok ? `<span class="badge-soft ok">● Huawei ONT</span>` : ""}
                 ${this._state?.nvr_ok ? `<span class="badge-soft ok">● Dahua NVR</span>` : ""}
+                ${this._state?.proxmox_ok ? `<span class="badge-soft ok">● Proxmox VE</span>` : ""}
                 <span>Last scan: ${esc(lastScan)}</span>
               </div>
             </div>

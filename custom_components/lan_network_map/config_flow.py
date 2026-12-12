@@ -18,6 +18,9 @@ from .const import (
     CONF_NVR_HOST,
     CONF_NVR_PASS,
     CONF_NVR_USER,
+    CONF_PROXMOX_HOST,
+    CONF_PROXMOX_TOKEN_ID,
+    CONF_PROXMOX_TOKEN_SECRET,
     CONF_SCAN_INTERVAL,
     CONF_SUBNET,
     DEFAULT_AUTO_DISCOVER,
@@ -49,6 +52,9 @@ def _build_schema(defaults: dict[str, Any]) -> vol.Schema:
             vol.Optional(CONF_NVR_HOST, default=defaults.get(CONF_NVR_HOST, "")): str,
             vol.Optional(CONF_NVR_USER, default=defaults.get(CONF_NVR_USER, "")): str,
             vol.Optional(CONF_NVR_PASS, default=defaults.get(CONF_NVR_PASS, "")): _PASSWORD_SELECTOR,
+            vol.Optional(CONF_PROXMOX_HOST, default=defaults.get(CONF_PROXMOX_HOST, "")): str,
+            vol.Optional(CONF_PROXMOX_TOKEN_ID, default=defaults.get(CONF_PROXMOX_TOKEN_ID, "")): str,
+            vol.Optional(CONF_PROXMOX_TOKEN_SECRET, default=defaults.get(CONF_PROXMOX_TOKEN_SECRET, "")): _PASSWORD_SELECTOR,
         }
     )
 

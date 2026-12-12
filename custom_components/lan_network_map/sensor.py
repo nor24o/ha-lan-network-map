@@ -82,5 +82,6 @@ class LanSummarySensor(CoordinatorEntity[LanNetworkMapCoordinator], SensorEntity
             "reservations_count": len(data.get("reservations", {})),
             "huawei_connected": data.get("huawei_ok", False),
             "nvr_connected": data.get("nvr_ok", False),
+            "proxmox_connected": data.get("proxmox_ok", False),
             "last_scan": data.get("last_scan"),
         }
