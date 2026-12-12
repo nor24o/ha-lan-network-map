@@ -29,9 +29,23 @@ _DHCP_STATIC_RE = re.compile(
 )
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 
-# Built-in OUI classification prefixes (first 3 bytes lowercase)
+_BAD_TITLES = {
+    "",
+    "index",
+    "error",
+    "401 unauthorized",
+    "403 forbidden",
+    "404 not found",
+    "unauthorized",
+    "forbidden",
+    "login incorrect",
+    "login",
+    "document error: unauthorized",
+    "waiting...",
+}
+
+# Public IEEE vendor OUI prefixes (first 3 bytes lowercase)
 _OUI_MAP: dict[str, tuple[str, str]] = {
-    # Network infrastructure
     "34:0a:98": ("network", "Huawei Router"),
     "00:06:f6": ("network", "Cisco Access Point / Switch"),
     "00:1b:d5": ("network", "Cisco Network"),
@@ -51,7 +65,6 @@ _OUI_MAP: dict[str, tuple[str, str]] = {
     "48:8f:5a": ("network", "MikroTik Router"),
     "d4:ca:6d": ("network", "MikroTik Router"),
     "64:d1:54": ("network", "MikroTik Router"),
-    # Servers & office
     "bc:24:11": ("server", "Proxmox VM / LXC"),
     "6c:4b:90": ("server", "Server / Host"),
     "b4:45:06": ("server", "Dell Server / NAS"),
@@ -60,14 +73,12 @@ _OUI_MAP: dict[str, tuple[str, str]] = {
     "dc:a6:32": ("server", "Raspberry Pi"),
     "e4:5f:01": ("server", "Raspberry Pi"),
     "2c:cf:67": ("server", "Raspberry Pi"),
-    # NVR & Cameras
     "e4:24:6c": ("nvr", "Dahua NVR / Recorder"),
     "44:19:b6": ("camera", "Hikvision IP Camera"),
     "2c:a5:9c": ("camera", "Hikvision IP Camera"),
     "c4:2f:90": ("camera", "Hikvision IP Camera"),
     "c0:56:e3": ("camera", "Hikvision IP Camera"),
     "48:ea:63": ("camera", "Tiandy / ONVIF Camera"),
-    # IoT & Smart Home
     "c4:5b:be": ("iot", "Espressif ESP"),
     "30:83:98": ("iot", "Espressif ESP"),
     "8c:ce:4e": ("iot", "Espressif ESP"),
@@ -95,6 +106,24 @@ def _unescape_hw(text: str) -> str:
         .replace("\\x5f", "_")
         .replace("\\x20", " ")
     )
+
+
+def _clean_title(title: str) -> str:
+    t = re.sub(r"\s+", " ", title or "").strip()
+    tl = t.lower()
+    if tl in _BAD_TITLES or tl.startswith("401 ") or tl.startswith("403 ") or tl.startswith("404 "):
+        return ""
+    t = re.sub(r"\s*-\s*LuCI$", "", t, flags=re.IGNORECASE).strip()
+    t = re.sub(r"\s*\(build\s+\d+\)\s*-\s*Info$", "", t, flags=re.IGNORECASE).strip()
+    return t
+
+
+def _ip_in_range(ip: str, start: str, end: str) -> bool:
+    try:
+        v = int(ipaddress.IPv4Address(ip))
+        return int(ipaddress.IPv4Address(start)) <= v <= int(ipaddress.IPv4Address(end))
+    except ValueError:
+        return False
 
 
 async def async_ping_host(ip: str, timeout: float = 1.0) -> tuple[bool, float | None]:
@@ -132,7 +161,7 @@ async def async_probe_ports(
         nonlocal best_rtt
         start = time.monotonic()
         try:
-            _, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout=0.45)
+            _, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout=0.5)
             rtt = round((time.monotonic() - start) * 1000, 1)
             open_ports.append(port)
             if best_rtt is None or rtt < best_rtt:
@@ -147,33 +176,6 @@ async def async_probe_ports(
 
     await asyncio.gather(*[_try(p) for p in ports])
     return sorted(open_ports), best_rtt
-
-
-_BAD_TITLES = {
-    "",
-    "index",
-    "error",
-    "401 unauthorized",
-    "403 forbidden",
-    "404 not found",
-    "unauthorized",
-    "forbidden",
-    "login incorrect",
-    "login",
-    "document error: unauthorized",
-    "waiting...",
-}
-
-
-def _clean_title(title: str) -> str:
-    t = re.sub(r"\s+", " ", title or "").strip()
-    tl = t.lower()
-    if tl in _BAD_TITLES or tl.startswith("401 ") or tl.startswith("403 ") or tl.startswith("404 "):
-        return ""
-    # Strip trailing " - LuCI" or " (build ...) - Info"
-    t = re.sub(r"\s*-\s*LuCI$", "", t, flags=re.IGNORECASE).strip()
-    t = re.sub(r"\s*\(build\s+\d+\)\s*-\s*Info$", "", t, flags=re.IGNORECASE).strip()
-    return t
 
 
 async def async_grab_http_hint(session: aiohttp.ClientSession, ip: str, port: int = 80) -> tuple[str, str]:
@@ -192,8 +194,7 @@ async def async_grab_http_hint(session: aiohttp.ClientSession, ip: str, port: in
                 rm = re.search(r'realm="([^"]+)"', realm)
                 if rm:
                     title = _clean_title(rm.group(1))
-            # OpenWrt LuCI title check if root redirected or returned blank
-            if not title and (port == 80) and ("luci" in body.lower() or "openwrt" in body.lower() or resp.status in (200, 403)):
+            if not title and port == 80 and ("luci" in body.lower() or "openwrt" in body.lower() or resp.status in (200, 403)):
                 try:
                     async with session.get(f"http://{ip}/cgi-bin/luci/", timeout=t) as lr:
                         lbody = await lr.text(errors="ignore")
@@ -227,12 +228,11 @@ def read_linux_arp_table() -> dict[str, str]:
 
 
 async def async_poll_huawei(
-    session: aiohttp.ClientSession,
     host: str,
     username: str,
     password: str,
 ) -> dict[str, Any]:
-    """Poll Huawei HG8xxx ONT using raw Cookie header handling (compatible with sid= cookies)."""
+    """Poll Huawei HG8xxx ONT with UTF-8 BOM stripping and DummyCookieJar."""
     result: dict[str, Any] = {
         "ok": False,
         "devices": {},
@@ -245,89 +245,93 @@ async def async_poll_huawei(
     base = f"http://{host}"
     timeout = aiohttp.ClientTimeout(total=6)
     try:
-        init_headers = {"Cookie": "body:Language:english:id=-1"}
-        async with session.get(f"{base}/asp/GetRandCount.asp", headers=init_headers, timeout=timeout) as r:
-            if r.status != 200:
-                return result
-            rand_token = (await r.text(errors="ignore")).strip()
+        async with aiohttp.ClientSession(
+            cookie_jar=aiohttp.DummyCookieJar(), timeout=timeout
+        ) as hw_sess:
+            init_headers = {"Cookie": "body:Language:english:id=-1"}
+            async with hw_sess.get(f"{base}/asp/GetRandCount.asp", headers=init_headers) as r:
+                if r.status != 200:
+                    return result
+                raw_bytes = await r.read()
+                # Strip UTF-8 BOM (EF BB BF) and any whitespace
+                rand_token = raw_bytes.decode("utf-8-sig", errors="ignore").strip().lstrip("\ufeff")
+                rand_token = re.sub(r"[^0-9a-fA-F]", "", rand_token)
+                if not rand_token:
+                    return result
 
-        b64_pw = base64.b64encode(password.encode("utf-8")).decode("ascii")
-        form = {
-            "UserName": username,
-            "PassWord": b64_pw,
-            "Language": "english",
-            "x.X_HW_Token": rand_token,
-        }
-        async with session.post(f"{base}/login.cgi", data=form, headers=init_headers, timeout=timeout) as lr:
-            if lr.status != 200:
-                return result
-            # Extract raw Set-Cookie because Huawei uses Cookie=sid=...:Language:english:id=1
-            raw_cookies = lr.headers.getall("Set-Cookie", [])
-            cookie_parts = [c.split(";", 1)[0].strip() for c in raw_cookies if c.strip()]
-            if not cookie_parts:
-                return result
-            auth_headers = {"Cookie": "; ".join(cookie_parts)}
+            b64_pw = base64.b64encode(password.encode("utf-8")).decode("ascii")
+            raw_body = f"UserName={username}&PassWord={b64_pw}&Language=english&x.X_HW_Token={rand_token}"
+            post_headers = {
+                "Cookie": "body:Language:english:id=-1",
+                "Content-Type": "application/x-www-form-urlencoded",
+            }
+            async with hw_sess.post(f"{base}/login.cgi", data=raw_body, headers=post_headers) as lr:
+                if lr.status != 200:
+                    return result
+                raw_cookies = lr.headers.getall("Set-Cookie", [])
+                cookie_parts = [c.split(";", 1)[0].strip() for c in raw_cookies if c.strip()]
+                if not cookie_parts:
+                    _LOGGER.debug("Huawei login returned no Set-Cookie for %s", host)
+                    return result
+                auth_headers = {"Cookie": "; ".join(cookie_parts)}
 
-        # 1. LAN User Devices
-        async with session.get(
-            f"{base}/html/bbsp/common/GetLanUserDevInfo.asp",
-            headers=auth_headers,
-            timeout=timeout,
-        ) as ur:
-            if ur.status == 200:
-                raw = _unescape_hw(await ur.text(errors="ignore"))
-                for m in _USER_DEV_RE.finditer(raw):
-                    ip = m.group(1).strip()
-                    if not ip or ip == "0.0.0.0":
-                        continue
-                    mac = m.group(2).strip().lower()
-                    ip_type = m.group(4).strip()
-                    vendor = m.group(5).strip()
-                    status = m.group(6).strip()
-                    hostname = m.group(9).strip()
-                    existing = result["devices"].get(ip)
-                    if not existing or (status == "Online" and existing.get("hw_status") != "Online"):
-                        result["devices"][ip] = {
-                            "ip": ip,
-                            "mac": mac,
-                            "ip_mode": ip_type.lower() if ip_type else "",
-                            "hostname": hostname,
-                            "vendor_hint": "" if vendor == "--" else vendor,
-                            "hw_status": status,
+            # 1. LAN User Devices
+            async with hw_sess.get(
+                f"{base}/html/bbsp/common/GetLanUserDevInfo.asp",
+                headers=auth_headers,
+            ) as ur:
+                if ur.status == 200:
+                    raw = _unescape_hw(await ur.text(errors="ignore"))
+                    for m in _USER_DEV_RE.finditer(raw):
+                        ip = m.group(1).strip()
+                        if not ip or ip == "0.0.0.0":
+                            continue
+                        mac = m.group(2).strip().lower()
+                        ip_type = m.group(4).strip()
+                        vendor = m.group(5).strip()
+                        status = m.group(6).strip()
+                        hostname = m.group(9).strip()
+                        existing = result["devices"].get(ip)
+                        if not existing or (status == "Online" and existing.get("hw_status") != "Online"):
+                            result["devices"][ip] = {
+                                "ip": ip,
+                                "mac": mac,
+                                "ip_mode": ip_type.lower() if ip_type else "",
+                                "hostname": hostname,
+                                "vendor_hint": "" if vendor == "--" else vendor,
+                                "hw_status": status,
+                            }
+
+            # 2. DHCP Pool Range
+            async with hw_sess.get(
+                f"{base}/html/bbsp/dhcpservercfg/dhcp2.asp",
+                headers=auth_headers,
+            ) as dr:
+                if dr.status == 200:
+                    raw = _unescape_hw(await dr.text(errors="ignore"))
+                    dm = _DHCP_MAIN_RE.search(raw)
+                    if dm:
+                        result["dhcp_pool"] = {
+                            "enabled": dm.group(1) == "1",
+                            "start": dm.group(2),
+                            "end": dm.group(3),
+                            "lease_seconds": int(dm.group(4)) if dm.group(4).isdigit() else 3600,
                         }
 
-        # 2. DHCP Pool Range
-        async with session.get(
-            f"{base}/html/bbsp/dhcpservercfg/dhcp2.asp",
-            headers=auth_headers,
-            timeout=timeout,
-        ) as dr:
-            if dr.status == 200:
-                raw = _unescape_hw(await dr.text(errors="ignore"))
-                dm = _DHCP_MAIN_RE.search(raw)
-                if dm:
-                    result["dhcp_pool"] = {
-                        "enabled": dm.group(1) == "1",
-                        "start": dm.group(2),
-                        "end": dm.group(3),
-                        "lease_seconds": int(dm.group(4)) if dm.group(4).isdigit() else 3600,
-                    }
+            # 3. DHCP Static Reservations
+            async with hw_sess.get(
+                f"{base}/html/bbsp/dhcpstatic/dhcpstatic.asp",
+                headers=auth_headers,
+            ) as sr:
+                if sr.status == 200:
+                    raw = _unescape_hw(await sr.text(errors="ignore"))
+                    for sm in _DHCP_STATIC_RE.finditer(raw):
+                        ip = sm.group(3).strip()
+                        mac = sm.group(4).strip().lower()
+                        result["reservations"][ip] = mac
 
-        # 3. DHCP Static Reservations
-        async with session.get(
-            f"{base}/html/bbsp/dhcpstatic/dhcpstatic.asp",
-            headers=auth_headers,
-            timeout=timeout,
-        ) as sr:
-            if sr.status == 200:
-                raw = _unescape_hw(await sr.text(errors="ignore"))
-                for sm in _DHCP_STATIC_RE.finditer(raw):
-                    ip = sm.group(3).strip()
-                    mac = sm.group(4).strip().lower()
-                    result["reservations"][ip] = mac
-
-        if result["devices"] or result["dhcp_pool"] or result["reservations"]:
-            result["ok"] = True
+            if result["devices"] or result["dhcp_pool"] or result["reservations"]:
+                result["ok"] = True
     except Exception as err:
         _LOGGER.debug("Huawei poll failed (%s): %s", host, err)
 
@@ -486,7 +490,6 @@ def _auto_classify(
     hl = f"{hostname} {vendor_hint} {http_srv} {http_title}".lower()
     oui = mac[:8].lower() if len(mac) >= 8 else ""
 
-    # Strong port/HTTP fingerprints first
     if 8123 in open_ports or "home assistant" in hl:
         return "server", "Home Assistant", "Home Assistant"
     if 8006 in open_ports or "proxmox" in hl:
@@ -500,23 +503,19 @@ def _auto_classify(
     if 6668 in open_ports:
         return "iot", "Tuya Local IoT", hostname or f"Tuya .{ip.split('.')[-1]}"
 
-    # HTTP router / AP banners
     if any(k in hl for k in ("cisco-ios", "cisco ap", "dd-wrt", "ddwrt", "openwrt", "luci", "tp-link", "wr841", "rt-ac", "deco", "padavan", "router webserver", "ap-link")):
         label = http_title or hostname or _OUI_MAP.get(oui, ("network", "Network AP"))[1]
         return "network", http_title or _OUI_MAP.get(oui, ("network", "Network Device"))[1], label
 
-    # Hostname keyword heuristics
     if any(k in hl for k in ("esp", "wled", "openbk", "tasmota", "shelly", "tuya", "lwip", "google-home", "lgwebos", "bobcat", "lorahub", "relay", "powermeter", "staircase", "clock")):
         return "iot", http_title or "Smart Home / IoT", http_title or hostname or ip
     if any(k in hl for k in ("rustdesk", "meshcentral", "server", "nas", "docker", "ubuntu", "debian")):
         return "server", "Server / VM", hostname or ip
 
-    # OUI fallback
     if oui in _OUI_MAP:
         cat, role = _OUI_MAP[oui]
         return cat, role, hostname or http_title or role
 
-    # Remaining IP-range gentle hint for .2-.15 if port 80/443/22 open
     try:
         oct4 = int(ip.split(".")[-1])
         if 1 <= oct4 <= 15 and (80 in open_ports or 443 in open_ports or 22 in open_ports):
@@ -525,6 +524,33 @@ def _auto_classify(
         pass
 
     return "client", vendor_hint or "LAN Client", hostname or ip
+
+
+def _resolve_ip_mode(
+    ip: str,
+    gateway_ip: str,
+    nvr_host: str,
+    category: str,
+    stored: dict[str, Any],
+    hw_dev: dict[str, Any],
+    reservations: dict[str, str],
+    dhcp_pool: dict[str, Any] | None,
+) -> str:
+    """Determine accurate IP assignment mode without falsely labeling static gear as DHCP."""
+    if stored.get("ip_mode"):
+        return str(stored["ip_mode"]).lower()
+    if ip in reservations:
+        return "reserved"
+    if ip == gateway_ip or (nvr_host and ip == nvr_host):
+        return "static"
+    if dhcp_pool and dhcp_pool.get("start") and dhcp_pool.get("end"):
+        if not _ip_in_range(ip, dhcp_pool["start"], dhcp_pool["end"]):
+            return "static"
+    if hw_dev.get("ip_mode") in ("static", "dhcp"):
+        return hw_dev["ip_mode"]
+    if category in ("network", "server", "nvr", "camera"):
+        return "static"
+    return "dhcp"
 
 
 async def async_scan_network(
@@ -541,7 +567,7 @@ async def async_scan_network(
     nvr_host = nvr_cfg[0] if nvr_cfg else ""
 
     hw_task = (
-        async_poll_huawei(session, *huawei_cfg)
+        async_poll_huawei(*huawei_cfg)
         if huawei_cfg and all(huawei_cfg)
         else asyncio.sleep(0, result={"ok": False, "devices": {}, "dhcp_pool": None, "reservations": {}})
     )
@@ -552,14 +578,24 @@ async def async_scan_network(
     )
     hw_data, nvr_data = await asyncio.gather(hw_task, nvr_task)
 
-    target_ips: set[str] = set(stored_devices.keys())
-    target_ips.add(gateway_ip)
-    if nvr_host:
-        target_ips.add(nvr_host)
-    target_ips.update(hw_data.get("devices", {}).keys())
-    target_ips.update(hw_data.get("reservations", {}).keys())
-    target_ips.update(nvr_data.get("by_ip", {}).keys())
+    # Filter out ancient offline dynamic DHCP entries from Huawei's historical cache
+    active_hw_ips = {
+        ip
+        for ip, info in hw_data.get("devices", {}).items()
+        if info.get("hw_status") == "Online"
+        or info.get("ip_mode") == "static"
+        or ip in hw_data.get("reservations", {})
+    }
 
+    priority_ips: set[str] = (
+        set(stored_devices.keys())
+        | {gateway_ip}
+        | ({nvr_host} if nvr_host else set())
+        | set(nvr_data.get("by_ip", {}).keys())
+        | set(hw_data.get("reservations", {}).keys())
+    )
+
+    target_ips: set[str] = set(priority_ips) | active_hw_ips
     if auto_discover:
         try:
             net = ipaddress.ip_network(subnet_cidr, strict=False)
@@ -574,10 +610,13 @@ async def async_scan_network(
     async def _probe(ip: str) -> tuple[str, bool, float | None]:
         async with sem:
             online, rtt = await async_ping_host(ip, timeout=1.0)
-            if not online and (ip in stored_devices or ip in nvr_data.get("by_ip", {}) or ip == gateway_ip or ip == nvr_host):
-                ports, prtt = await async_probe_ports(ip, (80, 443, 554, 22, 8123))
-                if ports:
-                    return ip, True, prtt
+            if not online and ip in priority_ips:
+                # Retry once on Wi-Fi jitter, then TCP fallback
+                online, rtt = await async_ping_host(ip, timeout=1.2)
+                if not online:
+                    ports, prtt = await async_probe_ports(ip, (80, 443, 554, 22, 8123))
+                    if ports:
+                        return ip, True, prtt
             return ip, online, rtt
 
     probe_results = await asyncio.gather(*[_probe(ip) for ip in target_ips])
@@ -588,17 +627,12 @@ async def async_scan_network(
     arp_map = read_linux_arp_table()
 
     interesting_ips = (
-        set(stored_devices.keys())
-        | {gateway_ip}
-        | ({nvr_host} if nvr_host else set())
-        | set(hw_data.get("devices", {}).keys())
-        | set(hw_data.get("reservations", {}).keys())
-        | set(nvr_data.get("by_ip", {}).keys())
+        priority_ips
+        | active_hw_ips
         | set(arp_map.keys())
         | {ip for ip, (on, _) in live_map.items() if on}
     )
 
-    # Lightly fingerprint online UNMANAGED devices so auto-classification works out of the box
     fp_sem = asyncio.Semaphore(24)
     fingerprints: dict[str, tuple[list[int], str, str]] = {}
 
@@ -618,6 +652,9 @@ async def async_scan_network(
 
     await asyncio.gather(*[_fingerprint(ip) for ip in interesting_ips])
 
+    dhcp_pool = hw_data.get("dhcp_pool")
+    reservations = hw_data.get("reservations", {})
+
     devices: dict[str, dict[str, Any]] = {}
     for ip in interesting_ips:
         stored = stored_devices.get(ip, {})
@@ -625,7 +662,7 @@ async def async_scan_network(
         nvr_cam = nvr_data.get("by_ip", {}).get(ip, {})
         online, rtt = live_map.get(ip, (False, None))
 
-        mac = stored.get("mac") or hw_dev.get("mac") or hw_data.get("reservations", {}).get(ip, "") or arp_map.get(ip, "")
+        mac = stored.get("mac") or hw_dev.get("mac") or reservations.get(ip, "") or arp_map.get(ip, "")
         hostname = stored.get("hostname") or hw_dev.get("hostname") or ""
         ports, srv, title = fingerprints.get(ip, ([], "", ""))
 
@@ -645,8 +682,15 @@ async def async_scan_network(
         category = stored.get("category") or auto_cat
         name = stored.get("name") or (nvr_cam.get("name") if nvr_cam else "") or auto_name or hostname or ip
         role = stored.get("role") or auto_role
-        ip_mode = stored.get("ip_mode") or (
-            "reserved" if ip in hw_data.get("reservations", {}) else hw_dev.get("ip_mode") or "dhcp"
+        ip_mode = _resolve_ip_mode(
+            ip=ip,
+            gateway_ip=gateway_ip,
+            nvr_host=nvr_host,
+            category=category,
+            stored=stored,
+            hw_dev=hw_dev,
+            reservations=reservations,
+            dhcp_pool=dhcp_pool,
         )
 
         devices[ip] = {
@@ -670,7 +714,7 @@ async def async_scan_network(
             "last_seen": now_iso if online else stored.get("last_seen"),
         }
 
-    # Auto-detect proxy-ARP Wi-Fi bridges: if multiple IPs share a network device's MAC, link them as children!
+    # Auto-link devices sharing a proxy-ARP Wi-Fi bridge's MAC under that bridge
     mac_to_net_ip: dict[str, str] = {}
     for ip, dev in sorted(devices.items(), key=lambda kv: [int(x) for x in kv[0].split(".") if x.isdigit()]):
         if dev["category"] == "network" and dev["mac"] and ip != gateway_ip:
@@ -686,8 +730,8 @@ async def async_scan_network(
         "last_scan": now_iso,
         "subnet": subnet_cidr,
         "devices": devices,
-        "dhcp_pool": hw_data.get("dhcp_pool"),
-        "reservations": hw_data.get("reservations", {}),
+        "dhcp_pool": dhcp_pool,
+        "reservations": reservations,
         "huawei_ok": hw_data.get("ok", False),
         "nvr_ok": nvr_data.get("ok", False),
         "nvr_channels": nvr_data.get("channels", {}),

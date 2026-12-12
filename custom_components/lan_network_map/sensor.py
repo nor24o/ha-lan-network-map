@@ -6,10 +6,11 @@ from typing import Any
 from homeassistant.components.sensor import SensorEntity, SensorStateClass
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
+from .const import DOMAIN, NAME, VERSION
 from .coordinator import LanNetworkMapCoordinator
 
 
@@ -22,10 +23,10 @@ async def async_setup_entry(
     coordinator: LanNetworkMapCoordinator = hass.data[DOMAIN]["coordinator"]
     async_add_entities(
         [
-            LanSummarySensor(coordinator, "online_devices", "LAN Online Devices", "mdi:lan-connect"),
-            LanSummarySensor(coordinator, "offline_devices", "LAN Offline Devices", "mdi:lan-disconnect"),
-            LanSummarySensor(coordinator, "cameras_online", "LAN Cameras Online", "mdi:cctv"),
-            LanSummarySensor(coordinator, "network_gear_online", "LAN Network Gear Online", "mdi:router-wireless"),
+            LanSummarySensor(coordinator, entry.entry_id, "online_devices", "LAN Online Devices", "mdi:lan-connect"),
+            LanSummarySensor(coordinator, entry.entry_id, "offline_devices", "LAN Offline Devices", "mdi:lan-disconnect"),
+            LanSummarySensor(coordinator, entry.entry_id, "cameras_online", "LAN Cameras Online", "mdi:cctv"),
+            LanSummarySensor(coordinator, entry.entry_id, "network_gear_online", "LAN Network Gear Online", "mdi:router-wireless"),
         ]
     )
 
@@ -38,6 +39,7 @@ class LanSummarySensor(CoordinatorEntity[LanNetworkMapCoordinator], SensorEntity
     def __init__(
         self,
         coordinator: LanNetworkMapCoordinator,
+        entry_id: str,
         metric: str,
         name: str,
         icon: str,
@@ -47,6 +49,13 @@ class LanSummarySensor(CoordinatorEntity[LanNetworkMapCoordinator], SensorEntity
         self._attr_name = name
         self._attr_unique_id = f"{DOMAIN}_{metric}"
         self._attr_icon = icon
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry_id)},
+            name=NAME,
+            manufacturer=NAME,
+            model=coordinator.subnet,
+            sw_version=VERSION,
+        )
 
     @property
     def native_value(self) -> int:
@@ -70,6 +79,7 @@ class LanSummarySensor(CoordinatorEntity[LanNetworkMapCoordinator], SensorEntity
             "gateway": data.get("gateway"),
             "total_devices": len(devices),
             "dhcp_pool": data.get("dhcp_pool"),
+            "reservations_count": len(data.get("reservations", {})),
             "huawei_connected": data.get("huawei_ok", False),
             "nvr_connected": data.get("nvr_ok", False),
             "last_scan": data.get("last_scan"),

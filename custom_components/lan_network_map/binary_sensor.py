@@ -9,10 +9,11 @@ from homeassistant.components.binary_sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
+from .const import DOMAIN, NAME, VERSION
 from .coordinator import LanNetworkMapCoordinator
 
 
@@ -34,7 +35,7 @@ async def async_setup_entry(
                 continue
             if dev.get("pinned") or dev.get("category") in ("network", "server", "nvr", "camera"):
                 tracked.add(ip)
-                new_entities.append(LanDeviceConnectivitySensor(coordinator, ip))
+                new_entities.append(LanDeviceConnectivitySensor(coordinator, entry.entry_id, ip))
         if new_entities:
             async_add_entities(new_entities)
 
@@ -47,11 +48,18 @@ class LanDeviceConnectivitySensor(CoordinatorEntity[LanNetworkMapCoordinator], B
 
     _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
 
-    def __init__(self, coordinator: LanNetworkMapCoordinator, ip: str) -> None:
+    def __init__(self, coordinator: LanNetworkMapCoordinator, entry_id: str, ip: str) -> None:
         super().__init__(coordinator)
         self._ip = ip
         slug = ip.replace(".", "_")
         self._attr_unique_id = f"{DOMAIN}_host_{slug}"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry_id)},
+            name=NAME,
+            manufacturer=NAME,
+            model=coordinator.subnet,
+            sw_version=VERSION,
+        )
 
     def _dev(self) -> dict[str, Any]:
         return (self.coordinator.data or {}).get("devices", {}).get(self._ip, {})

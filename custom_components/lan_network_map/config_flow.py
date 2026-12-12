@@ -7,6 +7,7 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
+from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, TextSelectorType
 
 from .const import (
     CONF_AUTO_DISCOVER,
@@ -26,6 +27,8 @@ from .const import (
     DOMAIN,
 )
 
+_PASSWORD_SELECTOR = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
+
 
 def _build_schema(defaults: dict[str, Any]) -> vol.Schema:
     return vol.Schema(
@@ -42,10 +45,10 @@ def _build_schema(defaults: dict[str, Any]) -> vol.Schema:
             ): bool,
             vol.Optional(CONF_HUAWEI_HOST, default=defaults.get(CONF_HUAWEI_HOST, "")): str,
             vol.Optional(CONF_HUAWEI_USER, default=defaults.get(CONF_HUAWEI_USER, "")): str,
-            vol.Optional(CONF_HUAWEI_PASS, default=defaults.get(CONF_HUAWEI_PASS, "")): str,
+            vol.Optional(CONF_HUAWEI_PASS, default=defaults.get(CONF_HUAWEI_PASS, "")): _PASSWORD_SELECTOR,
             vol.Optional(CONF_NVR_HOST, default=defaults.get(CONF_NVR_HOST, "")): str,
             vol.Optional(CONF_NVR_USER, default=defaults.get(CONF_NVR_USER, "")): str,
-            vol.Optional(CONF_NVR_PASS, default=defaults.get(CONF_NVR_PASS, "")): str,
+            vol.Optional(CONF_NVR_PASS, default=defaults.get(CONF_NVR_PASS, "")): _PASSWORD_SELECTOR,
         }
     )
 

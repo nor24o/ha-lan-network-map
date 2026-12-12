@@ -57,6 +57,7 @@ class LanNetworkMapPanel extends HTMLElement {
     this._layoutDir = "horizontal"; // horizontal | vertical
     this._expandIot = false;
     this._expandClients = false;
+    this._hideOffline = false;
     this._zoom = 1;
     this._panX = 24;
     this._panY = 24;
@@ -284,7 +285,10 @@ class LanNetworkMapPanel extends HTMLElement {
   /* ===================== GRAPHICAL SVG TOPOLOGY ENGINE ===================== */
 
   _buildTopologyTree() {
-    const devices = this._allDevices();
+    let devices = this._allDevices();
+    if (this._hideOffline) {
+      devices = devices.filter((d) => d.online || d.ip === (this._state?.gateway || "192.168.100.1"));
+    }
     if (!devices.length) return null;
     const gwIp = this._state?.gateway || "192.168.100.1";
     const byIp = new Map(devices.map((d) => [d.ip, d]));
@@ -573,6 +577,7 @@ class LanNetworkMapPanel extends HTMLElement {
             <button class="btn-sm" id="layoutDirBtn">${isH ? "⇅ Vertical" : "⇄ Horizontal"}</button>
             <button class="btn-sm ${this._expandIot ? "btn-active" : ""}" id="toggleIotBtn">💡 ${this._expandIot ? "Collapse IoT" : "Expand IoT"}</button>
             <button class="btn-sm ${this._expandClients ? "btn-active" : ""}" id="toggleClientsBtn">📱 ${this._expandClients ? "Collapse Clients" : "Expand Clients"}</button>
+            <button class="btn-sm ${this._hideOffline ? "btn-active" : ""}" id="toggleOfflineBtn">${this._hideOffline ? "👁️ Show Offline" : "● Online Only"}</button>
           </div>
           <div class="topo-hint">Drag canvas to pan · Scroll to zoom · Click any node to inspect or open Web UI</div>
         </div>
@@ -765,7 +770,7 @@ class LanNetworkMapPanel extends HTMLElement {
                   <td><div class="td-name">${esc(d.name)}</div>${d.hostname && d.hostname !== d.name ? `<div class="td-sub">${esc(d.hostname)}</div>` : ""}</td>
                   <td><span class="cat-pill" style="background:${meta.soft};color:${meta.color}">${meta.icon} ${esc(meta.label)}</span></td>
                   <td><div>${esc(d.role || "—")}</div>${d.parent_ip ? `<div class="td-sub">via ${esc(d.parent_ip)}</div>` : ""}</td>
-                  <td><span class="mode-pill">${esc(d.ip_mode || "dhcp")}</span></td>
+                  <td><span class="mode-pill mode-${esc(d.ip_mode || "dhcp")}">${esc(d.ip_mode || "dhcp")}</span></td>
                   <td class="mono">${esc(d.mac || "—")}</td>
                   <td>${d.latency_ms != null ? `${d.latency_ms} ms` : "—"}</td>
                   <td class="td-actions">
@@ -842,7 +847,7 @@ class LanNetworkMapPanel extends HTMLElement {
               <div class="cam-row"><span>Hostname</span><span>${esc(c.hostname || c.name)}</span></div>
               <div class="cam-row"><span>MAC</span><span class="mono">${esc(c.mac || "—")}</span></div>
               ${c.parent_ip ? `<div class="cam-row"><span>Uplink Bridge</span><span class="ip-chip">${esc(c.parent_ip)}</span></div>` : ""}
-              <div class="cam-row"><span>IP Mode</span><span class="mode-pill">${esc(c.ip_mode || "static")}</span></div>
+              <div class="cam-row"><span>IP Mode</span><span class="mode-pill mode-${esc(c.ip_mode || "static")}">${esc(c.ip_mode || "static")}</span></div>
             </div>
             <div class="cam-foot">
               <a class="btn-primary-sm" href="${esc(url)}" target="_blank" rel="noopener">Open Web UI ↗</a>
@@ -1009,8 +1014,8 @@ class LanNetworkMapPanel extends HTMLElement {
 
         .topbar {
           position: sticky; top: 0; z-index: 20;
-          display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
-          padding: 13px 20px; background: var(--surface); border-bottom: 1px solid var(--border);
+          display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+          padding: 12px 16px; background: var(--surface); border-bottom: 1px solid var(--border);
         }
         .brand { display: flex; align-items: center; gap: 12px; }
         .menu-btn { display: none; background: transparent; border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 6px 10px; font-size: 16px; cursor: pointer; }
@@ -1105,6 +1110,9 @@ class LanNetworkMapPanel extends HTMLElement {
         .ch-pill { background: var(--accent-soft); color: var(--accent); }
         .ch-pill.nvr { background: rgba(236,72,153,0.14); color: #ec4899; }
         .mode-pill { background: var(--surface-2); border: 1px solid var(--border); color: var(--text-muted); text-transform: uppercase; font-size: 10px; }
+        .mode-pill.mode-static { background: rgba(2,132,199,0.12); border-color: transparent; color: #0284c7; }
+        .mode-pill.mode-reserved { background: rgba(124,58,237,0.12); border-color: transparent; color: #7c3aed; }
+        .mode-pill.mode-dhcp { background: rgba(217,119,6,0.12); border-color: transparent; color: #b45309; }
         .lat-pill.ok { background: var(--ok-soft); color: var(--ok); }
         .lat-pill.down { background: var(--down-soft); color: var(--down); }
         .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; color: var(--text-muted); }
@@ -1162,8 +1170,9 @@ class LanNetworkMapPanel extends HTMLElement {
         .cam-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
         .cam-title-wrap { display: flex; align-items: center; gap: 7px; font-weight: 700; font-size: 15px; }
         .cam-body { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
-        .cam-row { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
-        .cam-row > span:first-child { color: var(--text-muted); }
+        .cam-row { display: flex; justify-content: space-between; gap: 10px; align-items: center; }
+        .cam-row > span:first-child { color: var(--text-muted); flex-shrink: 0; }
+        .cam-row > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; max-width: 68%; }
         .cam-foot { display: flex; justify-content: space-between; align-items: center; padding-top: 8px; border-top: 1px solid var(--border); }
 
         /* Modals */
@@ -1199,6 +1208,7 @@ class LanNetworkMapPanel extends HTMLElement {
               <div class="brand-sub">
                 <span class="badge-soft">${esc(this._state?.subnet || "192.168.100.0/24")}</span>
                 ${dhcp ? `<span class="badge-soft">DHCP ${esc(dhcp.start)}–.${esc(dhcp.end.split(".")[3])}</span>` : ""}
+                ${Object.keys(this._state?.reservations || {}).length ? `<span class="badge-soft">${Object.keys(this._state.reservations).length} reserved</span>` : ""}
                 ${this._state?.huawei_ok ? `<span class="badge-soft ok">● Huawei ONT</span>` : ""}
                 ${this._state?.nvr_ok ? `<span class="badge-soft ok">● Dahua NVR</span>` : ""}
                 <span>Last scan: ${esc(lastScan)}</span>
@@ -1305,6 +1315,11 @@ class LanNetworkMapPanel extends HTMLElement {
     });
     root.getElementById("toggleClientsBtn")?.addEventListener("click", () => {
       this._expandClients = !this._expandClients;
+      this._needsFit = true;
+      this._render();
+    });
+    root.getElementById("toggleOfflineBtn")?.addEventListener("click", () => {
+      this._hideOffline = !this._hideOffline;
       this._needsFit = true;
       this._render();
     });
