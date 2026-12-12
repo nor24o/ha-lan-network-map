@@ -1,12 +1,15 @@
-/* LAN Network Map — Home Assistant Sidebar Panel (Dual Light/Dark Theme) */
+/* LAN Network Map v1.1.0 — Home Assistant Sidebar Panel
+ * Interactive Graphical SVG Topology + Device Tree + 1-254 IP Map + Cameras/NVR
+ * Dual Light/Dark/Auto Theme (Light by default)
+ */
 
 const CATEGORY_META = {
-  network: { label: "Network", color: "#0ea5e9", soft: "rgba(14,165,233,0.12)", icon: "📡" },
-  server:  { label: "Servers", color: "#8b5cf6", soft: "rgba(139,92,246,0.12)", icon: "🖥️" },
-  nvr:     { label: "NVR",     color: "#ec4899", soft: "rgba(236,72,153,0.12)", icon: "📼" },
-  camera:  { label: "Cameras", color: "#10b981", soft: "rgba(16,185,129,0.12)", icon: "📷" },
-  iot:     { label: "IoT",     color: "#f59e0b", soft: "rgba(245,158,11,0.12)", icon: "💡" },
-  client:  { label: "Clients", color: "#64748b", soft: "rgba(100,116,139,0.12)", icon: "📱" },
+  network: { label: "Network", color: "#0284c7", soft: "rgba(2,132,199,0.12)", icon: "📡" },
+  server:  { label: "Servers", color: "#7c3aed", soft: "rgba(124,58,237,0.12)", icon: "🖥️" },
+  nvr:     { label: "NVR",     color: "#db2777", soft: "rgba(219,39,119,0.12)", icon: "📼" },
+  camera:  { label: "Cameras", color: "#059669", soft: "rgba(5,150,105,0.12)", icon: "📷" },
+  iot:     { label: "IoT",     color: "#d97706", soft: "rgba(217,119,6,0.12)", icon: "💡" },
+  client:  { label: "Clients", color: "#475569", soft: "rgba(71,85,105,0.12)", icon: "📱" },
 };
 
 const IP_ORDER = (a, b) => {
@@ -25,6 +28,11 @@ const esc = (s) =>
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
 
+const trunc = (s, n) => {
+  const str = String(s ?? "");
+  return str.length > n ? str.slice(0, n - 1) + "…" : str;
+};
+
 class LanNetworkMapPanel extends HTMLElement {
   constructor() {
     super();
@@ -34,15 +42,27 @@ class LanNetworkMapPanel extends HTMLElement {
     this._loading = true;
     this._scanning = false;
     this._error = "";
-    this._tab = "tree"; // tree | devices | ipmap | cameras
+    this._tab = "topology"; // topology | tree | devices | ipmap | cameras
     this._search = "";
     this._catFilter = "all";
     this._statusFilter = "all";
     this._themeMode = localStorage.getItem("lan_network_map_theme") || "light"; // light | dark | auto
     this._editDevice = null;
+    this._selectedNode = null;
     this._showImport = false;
     this._pollTimer = null;
     this._rendered = false;
+
+    // Graphical Topology state
+    this._layoutDir = "horizontal"; // horizontal | vertical
+    this._expandIot = false;
+    this._expandClients = false;
+    this._zoom = 1;
+    this._panX = 24;
+    this._panY = 24;
+    this._needsFit = true;
+    this._dragging = false;
+    this._dragStart = { x: 0, y: 0, panX: 0, panY: 0 };
   }
 
   set hass(hass) {
@@ -169,6 +189,7 @@ class LanNetworkMapPanel extends HTMLElement {
   }
 
   _openEdit(dev) {
+    this._selectedNode = null;
     this._editDevice = {
       ip: dev?.ip || "",
       name: dev?.name || "",
@@ -210,6 +231,7 @@ class LanNetworkMapPanel extends HTMLElement {
       const res = await this._ws("save_device", { device });
       if (res?.state) this._state = res.state;
       this._editDevice = null;
+      this._needsFit = true;
       this._render();
     } catch (e) {
       alert("Save failed: " + (e?.message || e));
@@ -224,6 +246,7 @@ class LanNetworkMapPanel extends HTMLElement {
       const res = await this._ws("delete_device", { ip });
       if (res?.state) this._state = res.state;
       this._editDevice = null;
+      this._needsFit = true;
       this._render();
     } catch (e) {
       alert("Delete failed: " + (e?.message || e));
@@ -251,11 +274,351 @@ class LanNetworkMapPanel extends HTMLElement {
       const res = await this._ws("import_topology", { payload, replace });
       if (res?.state) this._state = res.state;
       this._showImport = false;
+      this._needsFit = true;
       this._render();
     } catch (e) {
       alert("Import failed: " + (e?.message || e));
     }
   }
+
+  /* ===================== GRAPHICAL SVG TOPOLOGY ENGINE ===================== */
+
+  _buildTopologyTree() {
+    const devices = this._allDevices();
+    if (!devices.length) return null;
+    const gwIp = this._state?.gateway || "192.168.100.1";
+    const byIp = new Map(devices.map((d) => [d.ip, d]));
+
+    let rootDev = byIp.get(gwIp);
+    if (!rootDev) {
+      rootDev = {
+        ip: gwIp,
+        name: "Main Gateway",
+        category: "network",
+        role: "Router / Gateway",
+        online: true,
+        latency_ms: null,
+        _synthetic: true,
+      };
+    }
+
+    const childMap = new Map();
+    const unparentedIot = [];
+    const unparentedClients = [];
+
+    for (const d of devices) {
+      if (d.ip === rootDev.ip) continue;
+      const pIp = d.parent_ip && byIp.has(d.parent_ip) && d.parent_ip !== d.ip ? d.parent_ip : "";
+      if (pIp) {
+        if (!childMap.has(pIp)) childMap.set(pIp, []);
+        childMap.get(pIp).push(d);
+      } else if (d.category === "iot") {
+        unparentedIot.push(d);
+      } else if (d.category === "client") {
+        unparentedClients.push(d);
+      } else {
+        if (!childMap.has(rootDev.ip)) childMap.set(rootDev.ip, []);
+        childMap.get(rootDev.ip).push(d);
+      }
+    }
+
+    const catOrder = { network: 0, server: 1, nvr: 2, camera: 3, iot: 4, client: 5 };
+    const sortDevs = (arr) =>
+      arr.sort((a, b) => (catOrder[a.category] ?? 9) - (catOrder[b.category] ?? 9) || IP_ORDER(a.ip, b.ip));
+
+    const visited = new Set();
+    const makeNode = (dev) => {
+      if (visited.has(dev.ip)) return null;
+      visited.add(dev.ip);
+      const kids = sortDevs([...(childMap.get(dev.ip) || [])])
+        .map((k) => makeNode(k))
+        .filter(Boolean);
+      return { id: dev.ip, dev, children: kids, isCluster: false };
+    };
+
+    const rootNode = makeNode(rootDev);
+
+    // Attach IoT cluster or individual IoT nodes
+    if (unparentedIot.length) {
+      const iotOnline = unparentedIot.filter((d) => d.online).length;
+      const cluster = {
+        id: "__cluster_iot__",
+        isCluster: true,
+        clusterType: "iot",
+        dev: {
+          ip: `${iotOnline}/${unparentedIot.length} online`,
+          name: `Smart Home / IoT (${unparentedIot.length})`,
+          category: "iot",
+          role: this._expandIot ? "Click to collapse" : "Click to expand nodes",
+          online: iotOnline > 0,
+        },
+        children: this._expandIot ? sortDevs(unparentedIot).map((d) => ({ id: d.ip, dev: d, children: [], isCluster: false })) : [],
+      };
+      rootNode.children.push(cluster);
+    }
+
+    // Attach Clients cluster or individual client nodes
+    if (unparentedClients.length) {
+      const clOnline = unparentedClients.filter((d) => d.online).length;
+      const cluster = {
+        id: "__cluster_clients__",
+        isCluster: true,
+        clusterType: "client",
+        dev: {
+          ip: `${clOnline}/${unparentedClients.length} online`,
+          name: `PCs & Mobile (${unparentedClients.length})`,
+          category: "client",
+          role: this._expandClients ? "Click to collapse" : "Click to expand nodes",
+          online: clOnline > 0,
+        },
+        children: this._expandClients ? sortDevs(unparentedClients).map((d) => ({ id: d.ip, dev: d, children: [], isCluster: false })) : [],
+      };
+      rootNode.children.push(cluster);
+    }
+
+    return rootNode;
+  }
+
+  _layoutTree(root) {
+    const isH = this._layoutDir === "horizontal";
+    const NODE_W = 216;
+    const NODE_H = 66;
+    const GAP_X = isH ? 88 : 26;
+    const GAP_Y = isH ? 18 : 74;
+
+    const nodes = [];
+    const edges = [];
+
+    const measure = (node) => {
+      if (!node.children.length) {
+        node._span = isH ? NODE_H : NODE_W;
+        return node._span;
+      }
+      const gap = isH ? GAP_Y : GAP_X;
+      let total = 0;
+      node.children.forEach((c, idx) => {
+        total += measure(c);
+        if (idx > 0) total += gap;
+      });
+      node._span = Math.max(isH ? NODE_H : NODE_W, total);
+      return node._span;
+    };
+
+    measure(root);
+
+    const place = (node, depth, offset) => {
+      const mySize = isH ? NODE_H : NODE_W;
+      const centerPos = offset + (node._span - mySize) / 2;
+      if (isH) {
+        node.x = 36 + depth * (NODE_W + GAP_X);
+        node.y = 36 + centerPos;
+      } else {
+        node.x = 36 + centerPos;
+        node.y = 36 + depth * (NODE_H + GAP_Y);
+      }
+      node.w = NODE_W;
+      node.h = NODE_H;
+      nodes.push(node);
+
+      let cursor = offset;
+      const gap = isH ? GAP_Y : GAP_X;
+      for (const c of node.children) {
+        place(c, depth + 1, cursor);
+        edges.push({ from: node, to: c });
+        cursor += c._span + gap;
+      }
+    };
+
+    place(root, 0, 0);
+
+    const maxX = Math.max(...nodes.map((n) => n.x + n.w)) + 48;
+    const maxY = Math.max(...nodes.map((n) => n.y + n.h)) + 48;
+    return { nodes, edges, width: maxX, height: maxY };
+  }
+
+  _renderTopologyView() {
+    const root = this._buildTopologyTree();
+    if (!root) {
+      return `<div class="empty-card">No devices yet. Click <strong>Scan Now</strong> or <strong>Import / Export</strong> to load your network topology.</div>`;
+    }
+    const { nodes, edges, width, height } = this._layoutTree(root);
+    const isH = this._layoutDir === "horizontal";
+    const isDark = this._effectiveTheme() === "dark";
+
+    const edgeBg = isDark ? "#334155" : "#cbd5e1";
+    const nodeFill = isDark ? "#1e293b" : "#ffffff";
+    const nodeStroke = isDark ? "#334155" : "#cbd5e1";
+    const textMain = isDark ? "#f1f5f9" : "#0f172a";
+    const textSub = isDark ? "#94a3b8" : "#64748b";
+    const chipBg = isDark ? "#0f172a" : "#f1f5f9";
+
+    const edgesSvg = edges
+      .map(({ from, to }) => {
+        const meta = CATEGORY_META[to.dev.category] || CATEGORY_META.client;
+        const isWireless = /link|bridge|wifi|repeater|deco|ap/i.test(`${to.dev.role || ""} ${to.dev.name || ""}`) && from.id !== to.id && to.dev.category === "network";
+        const stroke = to.dev.online ? meta.color : "#ef4444";
+        const dash = !to.dev.online ? "5 5" : isWireless ? "7 4" : "";
+        let d;
+        if (isH) {
+          const x1 = from.x + from.w;
+          const y1 = from.y + from.h / 2;
+          const x2 = to.x;
+          const y2 = to.y + to.h / 2;
+          const mx = (x1 + x2) / 2;
+          d = `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
+        } else {
+          const x1 = from.x + from.w / 2;
+          const y1 = from.y + from.h;
+          const x2 = to.x + to.w / 2;
+          const y2 = to.y;
+          const my = (y1 + y2) / 2;
+          d = `M ${x1} ${y1} C ${x1} ${my}, ${x2} ${my}, ${x2} ${y2}`;
+        }
+        return `
+          <path d="${d}" fill="none" stroke="${edgeBg}" stroke-width="3.2" opacity="0.45" />
+          <path d="${d}" fill="none" stroke="${stroke}" stroke-width="2" ${dash ? `stroke-dasharray="${dash}"` : ""} opacity="${to.dev.online ? "0.85" : "0.7"}" />
+        `;
+      })
+      .join("");
+
+    const nodesSvg = nodes
+      .map((n) => {
+        const d = n.dev;
+        const meta = CATEGORY_META[d.category] || CATEGORY_META.client;
+        const selected = this._selectedNode && this._selectedNode.ip === d.ip;
+        const borderCol = selected ? meta.color : d.online ? nodeStroke : "#fca5a5";
+        const lat = d.latency_ms != null ? `${d.latency_ms}ms` : d.online ? "UP" : "OFF";
+        const latColor = d.online ? "#059669" : "#dc2626";
+        const latBg = d.online ? "rgba(16,185,129,0.14)" : "rgba(239,68,68,0.14)";
+        const subText = trunc(d.role || d.hostname || d.category, 26);
+        const dataAttr = n.isCluster
+          ? `data-cluster="${esc(n.clusterType)}"`
+          : `data-node-ip="${esc(d.ip)}"`;
+
+        return `
+          <g class="svg-node ${n.isCluster ? "is-cluster" : ""}" transform="translate(${n.x},${n.y})" ${dataAttr}>
+            <rect x="0" y="0" width="${n.w}" height="${n.h}" rx="12" ry="12"
+              fill="${nodeFill}" stroke="${borderCol}" stroke-width="${selected ? 2.4 : 1.3}"
+              ${n.isCluster ? 'stroke-dasharray="5 3"' : ""} />
+            <rect x="0" y="0" width="5" height="${n.h}" rx="3" fill="${meta.color}" />
+            <rect x="13" y="13" width="32" height="32" rx="9" fill="${meta.soft}" />
+            <text x="29" y="34" text-anchor="middle" font-size="16">${meta.icon}</text>
+
+            <circle cx="${n.w - 13}" cy="13" r="4.5" fill="${d.online ? "#10b981" : "#ef4444"}" />
+            <text x="53" y="24" font-size="12.5" font-weight="700" fill="${textMain}">${esc(trunc(d.name, 17))}</text>
+
+            <rect x="53" y="30" width="102" height="16" rx="4" fill="${chipBg}" />
+            <text x="58" y="41.5" font-size="10.5" font-weight="600" font-family="ui-monospace,Consolas,monospace" fill="${textMain}">${esc(trunc(d.ip, 15))}</text>
+
+            ${
+              !n.isCluster
+                ? `<rect x="${n.w - 54}" y="30" width="44" height="16" rx="8" fill="${latBg}" />
+                   <text x="${n.w - 32}" y="41.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="${latColor}">${esc(lat)}</text>`
+                : ""
+            }
+            <text x="53" y="57" font-size="10" fill="${textSub}">${esc(subText)}</text>
+            ${
+              d.channel
+                ? `<rect x="${n.w - 42}" y="48" width="32" height="13" rx="6" fill="${meta.soft}" />
+                   <text x="${n.w - 26}" y="57.5" text-anchor="middle" font-size="9" font-weight="700" fill="${meta.color}">Ch ${esc(d.channel)}</text>`
+                : ""
+            }
+          </g>
+        `;
+      })
+      .join("");
+
+    // Inspector side card for selected node
+    let inspectorHtml = "";
+    if (this._selectedNode) {
+      const s = this._selectedNode;
+      const meta = CATEGORY_META[s.category] || CATEGORY_META.client;
+      const url = s.web_url || (["network", "server", "nvr", "camera"].includes(s.category) ? `http://${s.ip}` : "");
+      inspectorHtml = `
+        <div class="topo-inspector">
+          <div class="insp-head">
+            <div class="insp-title">
+              <span class="status-dot ${s.online ? "online" : "offline"}"></span>
+              <strong>${esc(s.name)}</strong>
+              <span class="cat-pill" style="background:${meta.soft};color:${meta.color}">${esc(meta.label)}</span>
+            </div>
+            <button class="btn-icon" id="closeInspector">✕</button>
+          </div>
+          <div class="insp-rows">
+            <div><span>IP</span><span class="ip-chip">${esc(s.ip)}</span></div>
+            <div><span>Status</span><strong style="color:${s.online ? "var(--ok)" : "var(--down)"}">${s.online ? "Online" : "Offline"}${s.latency_ms != null ? ` (${s.latency_ms} ms)` : ""}</strong></div>
+            ${s.hostname ? `<div><span>Hostname</span><span>${esc(s.hostname)}</span></div>` : ""}
+            ${s.role ? `<div><span>Role</span><span>${esc(s.role)}</span></div>` : ""}
+            ${s.mac ? `<div><span>MAC</span><span class="mono">${esc(s.mac)}</span></div>` : ""}
+            ${s.parent_ip ? `<div><span>Parent</span><span class="ip-chip">${esc(s.parent_ip)}</span></div>` : ""}
+            ${s.channel ? `<div><span>NVR Channel</span><span class="ch-pill">Ch ${esc(s.channel)}</span></div>` : ""}
+          </div>
+          <div class="insp-actions">
+            ${url ? `<a class="btn-primary-sm" href="${esc(url)}" target="_blank" rel="noopener">Open Web UI ↗</a>` : ""}
+            <button class="btn-sm" data-edit-ip="${esc(s.ip)}">✎ Edit / Change Parent</button>
+          </div>
+        </div>
+      `;
+    }
+
+    this._lastGraphDims = { width, height };
+
+    return `
+      <div class="topo-shell">
+        <div class="topo-toolbar">
+          <div class="topo-controls">
+            <button class="btn-sm" id="zoomInBtn" title="Zoom In">＋</button>
+            <button class="btn-sm" id="zoomOutBtn" title="Zoom Out">－</button>
+            <button class="btn-sm" id="zoomFitBtn" title="Fit to screen">⤢ Fit</button>
+            <button class="btn-sm" id="layoutDirBtn">${isH ? "⇅ Vertical" : "⇄ Horizontal"}</button>
+            <button class="btn-sm ${this._expandIot ? "btn-active" : ""}" id="toggleIotBtn">💡 ${this._expandIot ? "Collapse IoT" : "Expand IoT"}</button>
+            <button class="btn-sm ${this._expandClients ? "btn-active" : ""}" id="toggleClientsBtn">📱 ${this._expandClients ? "Collapse Clients" : "Expand Clients"}</button>
+          </div>
+          <div class="topo-hint">Drag canvas to pan · Scroll to zoom · Click any node to inspect or open Web UI</div>
+        </div>
+
+        <div class="topo-viewport" id="topoViewport">
+          <svg id="topoSvg" width="100%" height="100%">
+            <defs>
+              <pattern id="dotGrid" width="22" height="22" patternUnits="userSpaceOnUse">
+                <circle cx="2" cy="2" r="1" fill="${isDark ? "rgba(148,163,184,0.16)" : "rgba(100,116,139,0.18)"}" />
+              </pattern>
+            </defs>
+            <rect width="100%" height="100%" fill="url(#dotGrid)" />
+            <g id="topoWorld" transform="translate(${this._panX},${this._panY}) scale(${this._zoom})">
+              ${edgesSvg}
+              ${nodesSvg}
+            </g>
+          </svg>
+          ${inspectorHtml}
+        </div>
+      </div>
+    `;
+  }
+
+  _fitTopology() {
+    const vp = this.shadowRoot?.getElementById("topoViewport");
+    const dims = this._lastGraphDims;
+    if (!vp || !dims) return;
+    const rect = vp.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const scaleX = (rect.width - 24) / dims.width;
+    const scaleY = (rect.height - 24) / dims.height;
+    this._zoom = Math.max(0.35, Math.min(1.08, Math.min(scaleX, scaleY)));
+    this._panX = Math.max(12, (rect.width - dims.width * this._zoom) / 2);
+    this._panY = Math.max(12, (rect.height - dims.height * this._zoom) / 2);
+    this._needsFit = false;
+    this._applyTransform();
+  }
+
+  _applyTransform() {
+    const world = this.shadowRoot?.getElementById("topoWorld");
+    if (world) {
+      world.setAttribute("transform", `translate(${this._panX.toFixed(1)},${this._panY.toFixed(1)}) scale(${this._zoom.toFixed(3)})`);
+    }
+  }
+
+  /* ===================== LIST TREE VIEW ===================== */
 
   _renderTreeNode(dev, childrenMap, depth = 0, visited = new Set()) {
     if (!dev || visited.has(dev.ip)) return "";
@@ -269,7 +632,7 @@ class LanNetworkMapPanel extends HTMLElement {
       <div class="tree-branch depth-${Math.min(depth, 4)}">
         <div class="tree-card ${dev.online ? "is-online" : "is-offline"}" data-edit-ip="${esc(dev.ip)}">
           <div class="tree-card-left">
-            <span class="status-dot ${dev.online ? "online" : "offline"}" title="${dev.online ? "Online" : "Offline"}"></span>
+            <span class="status-dot ${dev.online ? "online" : "offline"}"></span>
             <span class="cat-icon" style="background:${meta.soft};color:${meta.color}">${meta.icon}</span>
             <div class="tree-meta">
               <div class="tree-title-row">
@@ -291,27 +654,20 @@ class LanNetworkMapPanel extends HTMLElement {
             <button class="btn-icon" data-edit-ip="${esc(dev.ip)}" title="Edit device">✎</button>
           </div>
         </div>
-        ${
-          kids.length
-            ? `<div class="tree-children">${kids.map((k) => this._renderTreeNode(k, childrenMap, depth + 1, visited)).join("")}</div>`
-            : ""
-        }
+        ${kids.length ? `<div class="tree-children">${kids.map((k) => this._renderTreeNode(k, childrenMap, depth + 1, visited)).join("")}</div>` : ""}
       </div>
     `;
   }
 
   _renderTreeView() {
     const devices = this._allDevices();
-    if (!devices.length) {
-      return `<div class="empty-card">No devices discovered yet. Click <strong>Scan Now</strong> or <strong>Import JSON</strong> to load your network map.</div>`;
-    }
+    if (!devices.length) return `<div class="empty-card">No devices discovered yet.</div>`;
     const gwIp = this._state?.gateway || "192.168.100.1";
     const byIp = new Map(devices.map((d) => [d.ip, d]));
     const root = byIp.get(gwIp) || devices.find((d) => d.category === "network") || devices[0];
 
     const childrenMap = new Map();
     const unparentedByCat = { network: [], server: [], nvr: [], camera: [], iot: [], client: [] };
-
     for (const d of devices) {
       if (d.ip === root.ip) continue;
       if (d.parent_ip && byIp.has(d.parent_ip) && d.parent_ip !== d.ip) {
@@ -322,15 +678,17 @@ class LanNetworkMapPanel extends HTMLElement {
       }
     }
 
-    // Attach direct children of root (network/server/nvr/camera without explicit parent)
     const visited = new Set();
-    const rootKids = childrenMap.get(root.ip) || [];
     const directMap = new Map(childrenMap);
-    directMap.set(root.ip, [...rootKids, ...unparentedByCat.network, ...unparentedByCat.server, ...unparentedByCat.nvr, ...unparentedByCat.camera]);
+    directMap.set(root.ip, [
+      ...(childrenMap.get(root.ip) || []),
+      ...unparentedByCat.network,
+      ...unparentedByCat.server,
+      ...unparentedByCat.nvr,
+      ...unparentedByCat.camera,
+    ]);
 
     const mainTreeHtml = this._renderTreeNode(root, directMap, 0, visited);
-
-    // Group remaining IoT & Clients cleanly as collapsible summary branches so tree stays readable
     const remainingIot = unparentedByCat.iot.filter((d) => !visited.has(d.ip));
     const remainingClients = unparentedByCat.client.filter((d) => !visited.has(d.ip));
 
@@ -360,8 +718,7 @@ class LanNetworkMapPanel extends HTMLElement {
               )
               .join("")}
           </div>
-        </details>
-      `;
+        </details>`;
     };
 
     return `
@@ -371,9 +728,10 @@ class LanNetworkMapPanel extends HTMLElement {
           ${renderGroupBucket("Smart Home & IoT Devices", "💡", remainingIot, "iot")}
           ${renderGroupBucket("PCs, Laptops & Mobile Clients", "📱", remainingClients, "client")}
         </div>
-      </div>
-    `;
+      </div>`;
   }
+
+  /* ===================== TABLE, IP MAP, CAMERAS VIEWS ===================== */
 
   _renderDevicesTable() {
     const list = this._filteredDevices();
@@ -382,37 +740,16 @@ class LanNetworkMapPanel extends HTMLElement {
       <div class="toolbar">
         <input class="search-input" type="search" placeholder="Search IP, name, hostname, MAC, role..." value="${esc(this._search)}" id="searchInput" />
         <div class="pill-group">
-          ${cats
-            .map((c) => {
-              const label = c === "all" ? "All" : CATEGORY_META[c].label;
-              return `<button class="filter-pill ${this._catFilter === c ? "active" : ""}" data-cat="${c}">${esc(label)}</button>`;
-            })
-            .join("")}
+          ${cats.map((c) => `<button class="filter-pill ${this._catFilter === c ? "active" : ""}" data-cat="${c}">${esc(c === "all" ? "All" : CATEGORY_META[c].label)}</button>`).join("")}
         </div>
         <div class="pill-group">
-          ${["all", "online", "offline"]
-            .map(
-              (s) =>
-                `<button class="filter-pill ${this._statusFilter === s ? "active" : ""}" data-status="${s}">${s[0].toUpperCase() + s.slice(1)}</button>`
-            )
-            .join("")}
+          ${["all", "online", "offline"].map((s) => `<button class="filter-pill ${this._statusFilter === s ? "active" : ""}" data-status="${s}">${s[0].toUpperCase() + s.slice(1)}</button>`).join("")}
         </div>
       </div>
-
       <div class="table-card">
         <table class="dev-table">
           <thead>
-            <tr>
-              <th>Status</th>
-              <th>IP</th>
-              <th>Name &amp; Hostname</th>
-              <th>Category</th>
-              <th>Role / Link</th>
-              <th>Mode</th>
-              <th>MAC</th>
-              <th>Latency</th>
-              <th>Actions</th>
-            </tr>
+            <tr><th>Status</th><th>IP</th><th>Name &amp; Hostname</th><th>Category</th><th>Role / Link</th><th>Mode</th><th>MAC</th><th>Latency</th><th>Actions</th></tr>
           </thead>
           <tbody>
             ${
@@ -425,15 +762,9 @@ class LanNetworkMapPanel extends HTMLElement {
                 <tr class="${d.online ? "" : "row-offline"}">
                   <td><span class="status-badge ${d.online ? "online" : "offline"}"><span class="status-dot ${d.online ? "online" : "offline"}"></span>${d.online ? "Online" : "Offline"}</span></td>
                   <td><span class="ip-chip">${esc(d.ip)}</span></td>
-                  <td>
-                    <div class="td-name">${esc(d.name)}</div>
-                    ${d.hostname && d.hostname !== d.name ? `<div class="td-sub">${esc(d.hostname)}</div>` : ""}
-                  </td>
+                  <td><div class="td-name">${esc(d.name)}</div>${d.hostname && d.hostname !== d.name ? `<div class="td-sub">${esc(d.hostname)}</div>` : ""}</td>
                   <td><span class="cat-pill" style="background:${meta.soft};color:${meta.color}">${meta.icon} ${esc(meta.label)}</span></td>
-                  <td>
-                    <div>${esc(d.role || "—")}</div>
-                    ${d.parent_ip ? `<div class="td-sub">via ${esc(d.parent_ip)}</div>` : ""}
-                  </td>
+                  <td><div>${esc(d.role || "—")}</div>${d.parent_ip ? `<div class="td-sub">via ${esc(d.parent_ip)}</div>` : ""}</td>
                   <td><span class="mode-pill">${esc(d.ip_mode || "dhcp")}</span></td>
                   <td class="mono">${esc(d.mac || "—")}</td>
                   <td>${d.latency_ms != null ? `${d.latency_ms} ms` : "—"}</td>
@@ -448,8 +779,7 @@ class LanNetworkMapPanel extends HTMLElement {
             }
           </tbody>
         </table>
-      </div>
-    `;
+      </div>`;
   }
 
   _renderIpMapView() {
@@ -459,48 +789,26 @@ class LanNetworkMapPanel extends HTMLElement {
     const byOctet = new Map();
     for (const d of this._allDevices()) {
       const parts = d.ip.split(".");
-      if (parts.slice(0, 3).join(".") === prefix) {
-        byOctet.set(Number(parts[3]), d);
-      }
+      if (parts.slice(0, 3).join(".") === prefix) byOctet.set(Number(parts[3]), d);
     }
-
     const cells = [];
     for (let i = 1; i <= 254; i++) {
       const dev = byOctet.get(i);
       const zone = this._getZoneForOctet(i);
       const ip = `${prefix}.${i}`;
       const zColor = zone?.color || "#94a3b8";
-      const title = dev
-        ? `${ip} — ${dev.name} (${dev.online ? "Online" : "Offline"}${dev.role ? ", " + dev.role : ""})`
-        : `${ip} — Free (${zone?.name || "Unassigned"}) · Click to assign`;
+      const title = dev ? `${ip} — ${dev.name} (${dev.online ? "Online" : "Offline"})` : `${ip} — Free (${zone?.name || "Unassigned"}) · Click to assign`;
       cells.push(`
-        <button
-          class="ip-cell ${dev ? (dev.online ? "used-online" : "used-offline") : "free"}"
-          style="--z:${zColor}"
-          title="${esc(title)}"
-          data-cell-ip="${esc(ip)}"
-        >
+        <button class="ip-cell ${dev ? (dev.online ? "used-online" : "used-offline") : "free"}" style="--z:${zColor}" title="${esc(title)}" data-cell-ip="${esc(ip)}">
           <span class="cell-num">.${i}</span>
           ${dev ? `<span class="cell-label">${esc(dev.name)}</span>` : `<span class="cell-free">free</span>`}
-        </button>
-      `);
+        </button>`);
     }
-
     return `
       <div class="zone-legend">
-        ${zones
-          .map(
-            (z) => `
-          <div class="legend-item">
-            <span class="legend-swatch" style="background:${esc(z.color)}"></span>
-            <strong>${esc(z.name)}</strong>
-            <span class="legend-range">.${z.start}–.${z.end}</span>
-          </div>`
-          )
-          .join("")}
+        ${zones.map((z) => `<div class="legend-item"><span class="legend-swatch" style="background:${esc(z.color)}"></span><strong>${esc(z.name)}</strong><span class="legend-range">.${z.start}–.${z.end}</span></div>`).join("")}
       </div>
-      <div class="ip-grid">${cells.join("")}</div>
-    `;
+      <div class="ip-grid">${cells.join("")}</div>`;
   }
 
   _renderCamerasView() {
@@ -511,11 +819,7 @@ class LanNetworkMapPanel extends HTMLElement {
         if (b.category === "nvr" && a.category !== "nvr") return 1;
         return (a.channel || 999) - (b.channel || 999) || IP_ORDER(a.ip, b.ip);
       });
-
-    if (!cams.length) {
-      return `<div class="empty-card">No cameras or NVR found yet. Add them or import your topology JSON.</div>`;
-    }
-
+    if (!cams.length) return `<div class="empty-card">No cameras or NVR found yet.</div>`;
     return `
       <div class="cam-grid">
         ${cams
@@ -547,8 +851,7 @@ class LanNetworkMapPanel extends HTMLElement {
           </div>`;
           })
           .join("")}
-      </div>
-    `;
+      </div>`;
   }
 
   _renderEditModal() {
@@ -570,9 +873,7 @@ class LanNetworkMapPanel extends HTMLElement {
               <label>MAC Address<input name="mac" value="${esc(d.mac)}" placeholder="aa:bb:cc:dd:ee:ff" /></label>
               <label>Category
                 <select name="category">
-                  ${Object.entries(CATEGORY_META)
-                    .map(([k, v]) => `<option value="${k}" ${d.category === k ? "selected" : ""}>${v.icon} ${v.label}</option>`)
-                    .join("")}
+                  ${Object.entries(CATEGORY_META).map(([k, v]) => `<option value="${k}" ${d.category === k ? "selected" : ""}>${v.icon} ${v.label}</option>`).join("")}
                 </select>
               </label>
               <label>IP Mode
@@ -583,9 +884,7 @@ class LanNetworkMapPanel extends HTMLElement {
               <label>Parent / Uplink Node
                 <select name="parent_ip">
                   <option value="">(Direct to Gateway)</option>
-                  ${parentChoices
-                    .map((p) => `<option value="${esc(p.ip)}" ${d.parent_ip === p.ip ? "selected" : ""}>${esc(p.ip)} — ${esc(p.name)}</option>`)
-                    .join("")}
+                  ${parentChoices.map((p) => `<option value="${esc(p.ip)}" ${d.parent_ip === p.ip ? "selected" : ""}>${esc(p.ip)} — ${esc(p.name)}</option>`).join("")}
                 </select>
               </label>
               <label>NVR Channel #<input name="channel" type="number" min="1" max="64" value="${esc(d.channel ?? "")}" placeholder="Optional" /></label>
@@ -603,8 +902,7 @@ class LanNetworkMapPanel extends HTMLElement {
             </div>
           </form>
         </div>
-      </div>
-    `;
+      </div>`;
   }
 
   _renderImportModal() {
@@ -635,8 +933,7 @@ class LanNetworkMapPanel extends HTMLElement {
             </div>
           </div>
         </div>
-      </div>
-    `;
+      </div>`;
   }
 
   _render() {
@@ -658,6 +955,8 @@ class LanNetworkMapPanel extends HTMLElement {
     let bodyHtml = "";
     if (this._loading && !this._state) {
       bodyHtml = `<div class="empty-card">Loading live network map...</div>`;
+    } else if (this._tab === "topology") {
+      bodyHtml = this._renderTopologyView();
     } else if (this._tab === "tree") {
       bodyHtml = this._renderTreeView();
     } else if (this._tab === "devices") {
@@ -711,105 +1010,82 @@ class LanNetworkMapPanel extends HTMLElement {
         .topbar {
           position: sticky; top: 0; z-index: 20;
           display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
-          padding: 14px 22px;
-          background: var(--surface);
-          border-bottom: 1px solid var(--border);
+          padding: 13px 20px; background: var(--surface); border-bottom: 1px solid var(--border);
         }
         .brand { display: flex; align-items: center; gap: 12px; }
-        .menu-btn {
-          display: none; background: transparent; border: 1px solid var(--border); color: var(--text);
-          border-radius: 8px; padding: 6px 10px; font-size: 16px; cursor: pointer;
-        }
-        .brand-logo {
-          width: 36px; height: 36px; border-radius: 10px;
-          background: linear-gradient(135deg, #0284c7, #10b981);
-          display: grid; place-items: center; color: #fff; font-size: 18px; font-weight: 700;
-        }
+        .menu-btn { display: none; background: transparent; border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 6px 10px; font-size: 16px; cursor: pointer; }
+        .brand-logo { width: 36px; height: 36px; border-radius: 10px; background: linear-gradient(135deg, #0284c7, #10b981); display: grid; place-items: center; color: #fff; font-size: 18px; font-weight: 700; }
         .brand h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.01em; }
         .brand-sub { font-size: 12px; color: var(--text-muted); display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 2px; }
         .badge-soft { padding: 2px 8px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); font-size: 11px; color: var(--text-muted); }
         .badge-soft.ok { background: var(--ok-soft); border-color: transparent; color: var(--ok); font-weight: 600; }
 
         .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-        .btn-primary, .btn-ghost, .btn-sm, .btn-danger, .btn-primary-sm, .btn-icon {
-          font: inherit; cursor: pointer; border-radius: 8px; transition: all .15s ease;
-        }
-        .btn-primary {
-          background: var(--accent); color: #fff; border: none; padding: 8px 14px; font-size: 13px; font-weight: 600;
-        }
+        .btn-primary, .btn-ghost, .btn-sm, .btn-danger, .btn-primary-sm, .btn-icon { font: inherit; cursor: pointer; border-radius: 8px; transition: all .15s ease; }
+        .btn-primary { background: var(--accent); color: #fff; border: none; padding: 8px 14px; font-size: 13px; font-weight: 600; }
         .btn-primary:hover { background: var(--accent-hover); }
         .btn-primary:disabled { opacity: .6; cursor: wait; }
-        .btn-ghost {
-          background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
-          padding: 7px 12px; font-size: 13px; font-weight: 500;
-        }
+        .btn-ghost { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); padding: 7px 12px; font-size: 13px; font-weight: 500; }
         .btn-ghost:hover { border-color: var(--accent); color: var(--accent); }
-        .btn-sm {
-          background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
-          padding: 4px 10px; font-size: 12px; font-weight: 500;
-        }
-        .btn-sm:hover { border-color: var(--accent); color: var(--accent); }
-        .btn-primary-sm {
-          display: inline-flex; align-items: center; text-decoration: none;
-          background: var(--accent); color: #fff; border: none; padding: 6px 12px; font-size: 12px; font-weight: 600;
-        }
+        .btn-sm { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); padding: 5px 10px; font-size: 12px; font-weight: 600; }
+        .btn-sm:hover, .btn-sm.btn-active { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+        .btn-primary-sm { display: inline-flex; align-items: center; text-decoration: none; background: var(--accent); color: #fff; border: none; padding: 6px 12px; font-size: 12px; font-weight: 600; }
         .btn-danger { background: var(--down-soft); color: var(--down); border: 1px solid transparent; padding: 8px 14px; font-size: 13px; font-weight: 600; }
         .btn-danger:hover { border-color: var(--down); }
         .btn-icon { background: transparent; border: 1px solid transparent; color: var(--text-muted); padding: 4px 8px; font-size: 14px; }
         .btn-icon:hover { background: var(--surface-2); color: var(--text); border-color: var(--border); }
-        .btn-link {
-          display: inline-flex; align-items: center; text-decoration: none;
-          padding: 4px 9px; border-radius: 7px; font-size: 12px; font-weight: 600;
-          color: var(--accent); background: var(--accent-soft);
-        }
-        .btn-link:hover { filter: brightness(0.95); }
+        .btn-link { display: inline-flex; align-items: center; text-decoration: none; padding: 4px 9px; border-radius: 7px; font-size: 12px; font-weight: 600; color: var(--accent); background: var(--accent-soft); }
 
-        .theme-switch {
-          display: inline-flex; background: var(--surface-2); border: 1px solid var(--border);
-          border-radius: 9px; padding: 2px; gap: 2px;
-        }
-        .theme-btn {
-          border: none; background: transparent; color: var(--text-muted); font-size: 12px; font-weight: 600;
-          padding: 5px 9px; border-radius: 7px; cursor: pointer;
-        }
+        .theme-switch { display: inline-flex; background: var(--surface-2); border: 1px solid var(--border); border-radius: 9px; padding: 2px; gap: 2px; }
+        .theme-btn { border: none; background: transparent; color: var(--text-muted); font-size: 12px; font-weight: 600; padding: 5px 9px; border-radius: 7px; cursor: pointer; }
         .theme-btn.active { background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
 
-        .container { max-width: 1440px; margin: 0 auto; padding: 18px 22px 42px; }
-        .error-banner {
-          background: var(--down-soft); color: var(--down); border: 1px solid var(--down);
-          padding: 10px 14px; border-radius: 10px; margin-bottom: 14px; font-size: 13px; font-weight: 500;
-        }
+        .container { max-width: 1520px; margin: 0 auto; padding: 16px 20px 36px; }
+        .error-banner { background: var(--down-soft); color: var(--down); border: 1px solid var(--down); padding: 10px 14px; border-radius: 10px; margin-bottom: 14px; font-size: 13px; }
 
-        .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 18px; }
-        .kpi-card {
-          background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-          padding: 14px 16px; box-shadow: var(--shadow);
-        }
-        .kpi-label { font-size: 12px; color: var(--text-muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; }
-        .kpi-val { font-size: 24px; font-weight: 800; margin-top: 4px; display: flex; align-items: baseline; gap: 6px; }
+        .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; margin-bottom: 16px; }
+        .kpi-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 13px 16px; box-shadow: var(--shadow); }
+        .kpi-label { font-size: 11.5px; color: var(--text-muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; }
+        .kpi-val { font-size: 23px; font-weight: 800; margin-top: 4px; display: flex; align-items: baseline; gap: 6px; }
         .kpi-sub { font-size: 12px; font-weight: 500; color: var(--text-muted); }
 
-        .tabs {
-          display: flex; gap: 6px; border-bottom: 1px solid var(--border); margin-bottom: 18px; overflow-x: auto;
-        }
-        .tab-btn {
-          border: none; background: transparent; color: var(--text-muted); font: inherit; font-size: 14px; font-weight: 600;
-          padding: 10px 16px; cursor: pointer; border-bottom: 2px solid transparent; white-space: nowrap;
-        }
+        .tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); margin-bottom: 16px; overflow-x: auto; }
+        .tab-btn { border: none; background: transparent; color: var(--text-muted); font: inherit; font-size: 13.5px; font-weight: 600; padding: 10px 15px; cursor: pointer; border-bottom: 2px solid transparent; white-space: nowrap; }
         .tab-btn:hover { color: var(--text); }
         .tab-btn.active { color: var(--accent); border-bottom-color: var(--accent); }
 
-        /* Tree View */
-        .tree-wrap { display: flex; flex-direction: column; gap: 10px; }
-        .tree-children {
-          margin-left: 26px; padding-left: 18px; border-left: 2px solid var(--border-strong);
-          display: flex; flex-direction: column; gap: 8px; margin-top: 8px;
-        }
-        .tree-card {
+        /* Graphical SVG Topology Canvas */
+        .topo-shell { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); overflow: hidden; }
+        .topo-toolbar {
           display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
-          background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-          padding: 11px 14px; box-shadow: var(--shadow); cursor: pointer; transition: border-color .15s ease;
+          padding: 10px 14px; border-bottom: 1px solid var(--border); background: var(--surface-2);
         }
+        .topo-controls { display: flex; flex-wrap: wrap; gap: 6px; }
+        .topo-hint { font-size: 12px; color: var(--text-muted); }
+        .topo-viewport {
+          position: relative; width: 100%; height: 66vh; min-height: 480px;
+          overflow: hidden; cursor: grab; user-select: none;
+        }
+        .topo-viewport.dragging { cursor: grabbing; }
+        .svg-node { cursor: pointer; transition: opacity .15s ease; }
+        .svg-node:hover rect:first-child { stroke: var(--accent); stroke-width: 2.2; }
+
+        .topo-inspector {
+          position: absolute; top: 14px; right: 14px; width: 290px; max-width: calc(100% - 28px);
+          background: var(--surface); border: 1px solid var(--border-strong); border-radius: 12px;
+          padding: 14px; box-shadow: 0 12px 30px rgba(15,23,42,0.18); z-index: 10;
+        }
+        .insp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+        .insp-title { display: flex; align-items: center; gap: 7px; font-size: 14px; flex-wrap: wrap; }
+        .insp-rows { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; margin-bottom: 12px; }
+        .insp-rows > div { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+        .insp-rows > div > span:first-child { color: var(--text-muted); }
+        .insp-actions { display: flex; gap: 8px; flex-wrap: wrap; padding-top: 10px; border-top: 1px solid var(--border); }
+
+        /* Tree List View */
+        .tree-wrap { display: flex; flex-direction: column; gap: 10px; }
+        .tree-children { margin-left: 26px; padding-left: 18px; border-left: 2px solid var(--border-strong); display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+        .tree-card { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 11px 14px; box-shadow: var(--shadow); cursor: pointer; }
         .tree-card:hover { border-color: var(--accent); }
         .tree-card.is-offline { opacity: 0.78; }
         .tree-card-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
@@ -819,22 +1095,13 @@ class LanNetworkMapPanel extends HTMLElement {
         .dev-name { font-weight: 700; font-size: 14px; }
         .tree-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; word-break: break-word; }
 
-        .cat-icon {
-          width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center;
-          font-size: 15px; flex-shrink: 0;
-        }
+        .cat-icon { width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; font-size: 15px; flex-shrink: 0; }
         .status-dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
         .status-dot.online { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
         .status-dot.offline { background: var(--down); box-shadow: 0 0 0 3px var(--down-soft); }
 
-        .ip-chip {
-          font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-          font-size: 12px; font-weight: 600; padding: 2px 7px; border-radius: 6px;
-          background: var(--surface-2); border: 1px solid var(--border); color: var(--text);
-        }
-        .cat-pill, .ch-pill, .mode-pill, .lat-pill {
-          font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; white-space: nowrap;
-        }
+        .ip-chip { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; font-weight: 600; padding: 2px 7px; border-radius: 6px; background: var(--surface-2); border: 1px solid var(--border); color: var(--text); }
+        .cat-pill, .ch-pill, .mode-pill, .lat-pill { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
         .ch-pill { background: var(--accent-soft); color: var(--accent); }
         .ch-pill.nvr { background: rgba(236,72,153,0.14); color: #ec4899; }
         .mode-pill { background: var(--surface-2); border: 1px solid var(--border); color: var(--text-muted); text-transform: uppercase; font-size: 10px; }
@@ -847,9 +1114,7 @@ class LanNetworkMapPanel extends HTMLElement {
         .bucket-head { display: flex; align-items: center; gap: 10px; cursor: pointer; list-style: none; font-size: 14px; }
         .bucket-count { margin-left: auto; font-size: 12px; color: var(--text-muted); font-weight: 600; }
         .bucket-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 8px; margin-top: 12px; }
-        .mini-card {
-          background: var(--surface-2); border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px; cursor: pointer;
-        }
+        .mini-card { background: var(--surface-2); border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px; cursor: pointer; }
         .mini-card:hover { border-color: var(--accent); }
         .mini-top { display: flex; align-items: center; gap: 6px; }
         .mini-name { font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
@@ -857,22 +1122,13 @@ class LanNetworkMapPanel extends HTMLElement {
 
         /* Table View */
         .toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 14px; }
-        .search-input {
-          flex: 1; min-width: 220px; padding: 8px 12px; border-radius: 9px;
-          border: 1px solid var(--border); background: var(--surface); color: var(--text); font: inherit; font-size: 13px;
-        }
+        .search-input { flex: 1; min-width: 220px; padding: 8px 12px; border-radius: 9px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font: inherit; font-size: 13px; }
         .pill-group { display: flex; flex-wrap: wrap; gap: 4px; }
-        .filter-pill {
-          border: 1px solid var(--border); background: var(--surface); color: var(--text-muted);
-          padding: 6px 10px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer;
-        }
+        .filter-pill { border: 1px solid var(--border); background: var(--surface); color: var(--text-muted); padding: 6px 10px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer; }
         .filter-pill.active { background: var(--accent); border-color: var(--accent); color: #fff; }
         .table-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow-x: auto; box-shadow: var(--shadow); }
         .dev-table { width: 100%; border-collapse: collapse; font-size: 13px; }
-        .dev-table th {
-          text-align: left; padding: 11px 12px; font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.03em;
-          color: var(--text-muted); background: var(--surface-2); border-bottom: 1px solid var(--border);
-        }
+        .dev-table th { text-align: left; padding: 11px 12px; font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.03em; color: var(--text-muted); background: var(--surface-2); border-bottom: 1px solid var(--border); }
         .dev-table td { padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: middle; }
         .dev-table tr:last-child td { border-bottom: none; }
         .dev-table tr.row-offline { opacity: 0.72; }
@@ -886,19 +1142,11 @@ class LanNetworkMapPanel extends HTMLElement {
 
         /* IP Map */
         .zone-legend { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
-        .legend-item {
-          display: inline-flex; align-items: center; gap: 6px; background: var(--surface);
-          border: 1px solid var(--border); border-radius: 8px; padding: 5px 10px; font-size: 12px;
-        }
+        .legend-item { display: inline-flex; align-items: center; gap: 6px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 5px 10px; font-size: 12px; }
         .legend-swatch { width: 11px; height: 11px; border-radius: 3px; }
         .legend-range { color: var(--text-muted); font-family: ui-monospace, monospace; font-size: 11px; }
         .ip-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 6px; }
-        .ip-cell {
-          display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
-          padding: 7px 8px; border-radius: 8px; border: 1px solid var(--border);
-          border-top: 3px solid var(--z); background: var(--surface); color: var(--text);
-          cursor: pointer; text-align: left; font: inherit; transition: transform .1s ease, border-color .15s ease;
-        }
+        .ip-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 7px 8px; border-radius: 8px; border: 1px solid var(--border); border-top: 3px solid var(--z); background: var(--surface); color: var(--text); cursor: pointer; text-align: left; font: inherit; }
         .ip-cell:hover { transform: translateY(-1px); border-color: var(--accent); }
         .ip-cell.free { opacity: 0.58; background: var(--surface-2); }
         .ip-cell.used-online { box-shadow: inset 0 0 0 1px rgba(16,185,129,0.35); }
@@ -907,12 +1155,9 @@ class LanNetworkMapPanel extends HTMLElement {
         .cell-label { font-size: 10.5px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; font-weight: 600; }
         .cell-free { font-size: 10px; color: var(--text-muted); }
 
-        /* Cameras Grid */
+        /* Cameras */
         .cam-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
-        .cam-card {
-          background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-          padding: 14px 16px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 12px;
-        }
+        .cam-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 12px; }
         .cam-card.cam-nvr { border-left: 4px solid #ec4899; }
         .cam-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
         .cam-title-wrap { display: flex; align-items: center; gap: 7px; font-weight: 700; font-size: 15px; }
@@ -922,24 +1167,14 @@ class LanNetworkMapPanel extends HTMLElement {
         .cam-foot { display: flex; justify-content: space-between; align-items: center; padding-top: 8px; border-top: 1px solid var(--border); }
 
         /* Modals */
-        .modal-backdrop {
-          position: fixed; inset: 0; z-index: 99; background: rgba(15,23,42,0.52);
-          display: grid; place-items: center; padding: 16px;
-        }
-        .modal {
-          width: 100%; max-width: 580px; max-height: 90vh; overflow-y: auto;
-          background: var(--surface); color: var(--text); border: 1px solid var(--border);
-          border-radius: 14px; padding: 18px 20px; box-shadow: 0 20px 50px rgba(0,0,0,0.25);
-        }
+        .modal-backdrop { position: fixed; inset: 0; z-index: 99; background: rgba(15,23,42,0.52); display: grid; place-items: center; padding: 16px; }
+        .modal { width: 100%; max-width: 580px; max-height: 90vh; overflow-y: auto; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 14px; padding: 18px 20px; box-shadow: 0 20px 50px rgba(0,0,0,0.25); }
         .modal-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
         .modal-head h3 { margin: 0; font-size: 17px; }
         .modal-form { display: flex; flex-direction: column; gap: 11px; }
         .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
         .modal-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 600; color: var(--text-muted); }
-        .modal-form input, .modal-form select, .modal-form textarea {
-          padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border);
-          background: var(--surface-2); color: var(--text); font: inherit; font-size: 13px;
-        }
+        .modal-form input, .modal-form select, .modal-form textarea { padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); font: inherit; font-size: 13px; }
         .chk-row { flex-direction: row !important; align-items: center; gap: 8px !important; color: var(--text) !important; font-weight: 500 !important; }
         .chk-row input { width: 16px; height: 16px; }
         .import-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; }
@@ -987,30 +1222,16 @@ class LanNetworkMapPanel extends HTMLElement {
           ${this._error ? `<div class="error-banner">${esc(this._error)}</div>` : ""}
 
           <section class="kpi-grid">
-            <div class="kpi-card">
-              <div class="kpi-label">Devices Online</div>
-              <div class="kpi-val">${online} <span class="kpi-sub">/ ${total} known</span></div>
-            </div>
-            <div class="kpi-card">
-              <div class="kpi-label">Network Gear</div>
-              <div class="kpi-val">${netOn} <span class="kpi-sub">/ ${netDevs.length} online</span></div>
-            </div>
-            <div class="kpi-card">
-              <div class="kpi-label">IP Cameras</div>
-              <div class="kpi-val">${camOn} <span class="kpi-sub">/ ${camDevs.length} online</span></div>
-            </div>
-            <div class="kpi-card">
-              <div class="kpi-label">Servers &amp; NVR</div>
-              <div class="kpi-val">${srvOn} <span class="kpi-sub">/ ${srvDevs.length} online</span></div>
-            </div>
-            <div class="kpi-card">
-              <div class="kpi-label">Free /24 IPs</div>
-              <div class="kpi-val">${freeCount} <span class="kpi-sub">/ 254 usable</span></div>
-            </div>
+            <div class="kpi-card"><div class="kpi-label">Devices Online</div><div class="kpi-val">${online} <span class="kpi-sub">/ ${total} known</span></div></div>
+            <div class="kpi-card"><div class="kpi-label">Network Gear</div><div class="kpi-val">${netOn} <span class="kpi-sub">/ ${netDevs.length} online</span></div></div>
+            <div class="kpi-card"><div class="kpi-label">IP Cameras</div><div class="kpi-val">${camOn} <span class="kpi-sub">/ ${camDevs.length} online</span></div></div>
+            <div class="kpi-card"><div class="kpi-label">Servers &amp; NVR</div><div class="kpi-val">${srvOn} <span class="kpi-sub">/ ${srvDevs.length} online</span></div></div>
+            <div class="kpi-card"><div class="kpi-label">Free /24 IPs</div><div class="kpi-val">${freeCount} <span class="kpi-sub">/ 254 usable</span></div></div>
           </section>
 
           <nav class="tabs">
-            <button class="tab-btn ${this._tab === "tree" ? "active" : ""}" data-tab="tree">🌳 Device Tree</button>
+            <button class="tab-btn ${this._tab === "topology" ? "active" : ""}" data-tab="topology">🕸️ Topology Map</button>
+            <button class="tab-btn ${this._tab === "tree" ? "active" : ""}" data-tab="tree">🌳 List Tree</button>
             <button class="tab-btn ${this._tab === "devices" ? "active" : ""}" data-tab="devices">📋 All Devices (${total})</button>
             <button class="tab-btn ${this._tab === "ipmap" ? "active" : ""}" data-tab="ipmap">🗺️ IP Map (1–254)</button>
             <button class="tab-btn ${this._tab === "cameras" ? "active" : ""}" data-tab="cameras">📷 Cameras &amp; NVR (${camDevs.length})</button>
@@ -1021,10 +1242,12 @@ class LanNetworkMapPanel extends HTMLElement {
 
         ${this._renderEditModal()}
         ${this._renderImportModal()}
-      </div>
-    `;
+      </div>`;
 
     this._bindEvents();
+    if (this._tab === "topology" && this._needsFit && this._state) {
+      requestAnimationFrame(() => this._fitTopology());
+    }
   }
 
   _bindEvents() {
@@ -1043,6 +1266,7 @@ class LanNetworkMapPanel extends HTMLElement {
     root.querySelectorAll("[data-tab]").forEach((btn) =>
       btn.addEventListener("click", () => {
         this._tab = btn.getAttribute("data-tab");
+        if (this._tab === "topology") this._needsFit = true;
         this._render();
       })
     );
@@ -1055,6 +1279,85 @@ class LanNetworkMapPanel extends HTMLElement {
     root.querySelectorAll("[data-status]").forEach((btn) =>
       btn.addEventListener("click", () => {
         this._statusFilter = btn.getAttribute("data-status");
+        this._render();
+      })
+    );
+
+    // Topology canvas controls & pan/zoom
+    root.getElementById("zoomInBtn")?.addEventListener("click", () => {
+      this._zoom = Math.min(2.2, this._zoom * 1.18);
+      this._applyTransform();
+    });
+    root.getElementById("zoomOutBtn")?.addEventListener("click", () => {
+      this._zoom = Math.max(0.28, this._zoom / 1.18);
+      this._applyTransform();
+    });
+    root.getElementById("zoomFitBtn")?.addEventListener("click", () => this._fitTopology());
+    root.getElementById("layoutDirBtn")?.addEventListener("click", () => {
+      this._layoutDir = this._layoutDir === "horizontal" ? "vertical" : "horizontal";
+      this._needsFit = true;
+      this._render();
+    });
+    root.getElementById("toggleIotBtn")?.addEventListener("click", () => {
+      this._expandIot = !this._expandIot;
+      this._needsFit = true;
+      this._render();
+    });
+    root.getElementById("toggleClientsBtn")?.addEventListener("click", () => {
+      this._expandClients = !this._expandClients;
+      this._needsFit = true;
+      this._render();
+    });
+    root.getElementById("closeInspector")?.addEventListener("click", () => {
+      this._selectedNode = null;
+      this._render();
+    });
+
+    const vp = root.getElementById("topoViewport");
+    if (vp) {
+      vp.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.1 : 0.91;
+        this._zoom = Math.max(0.25, Math.min(2.4, this._zoom * factor));
+        this._applyTransform();
+      }, { passive: false });
+
+      vp.addEventListener("pointerdown", (e) => {
+        if (e.target.closest(".svg-node") || e.target.closest(".topo-inspector")) return;
+        this._dragging = true;
+        vp.classList.add("dragging");
+        this._dragStart = { x: e.clientX, y: e.clientY, panX: this._panX, panY: this._panY };
+        vp.setPointerCapture(e.pointerId);
+      });
+      vp.addEventListener("pointermove", (e) => {
+        if (!this._dragging) return;
+        this._panX = this._dragStart.panX + (e.clientX - this._dragStart.x);
+        this._panY = this._dragStart.panY + (e.clientY - this._dragStart.y);
+        this._applyTransform();
+      });
+      const stopDrag = () => {
+        this._dragging = false;
+        vp.classList.remove("dragging");
+      };
+      vp.addEventListener("pointerup", stopDrag);
+      vp.addEventListener("pointercancel", stopDrag);
+    }
+
+    root.querySelectorAll("[data-node-ip]").forEach((el) =>
+      el.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const ip = el.getAttribute("data-node-ip");
+        this._selectedNode = this._state?.devices?.[ip] || { ip, name: ip, category: "network", online: true };
+        this._render();
+      })
+    );
+    root.querySelectorAll("[data-cluster]").forEach((el) =>
+      el.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const ct = el.getAttribute("data-cluster");
+        if (ct === "iot") this._expandIot = !this._expandIot;
+        if (ct === "client") this._expandClients = !this._expandClients;
+        this._needsFit = true;
         this._render();
       })
     );
@@ -1095,30 +1398,13 @@ class LanNetworkMapPanel extends HTMLElement {
       })
     );
 
-    // Edit modal events
-    root.getElementById("closeEdit")?.addEventListener("click", () => {
-      this._editDevice = null;
-      this._render();
-    });
-    root.getElementById("cancelEdit")?.addEventListener("click", () => {
-      this._editDevice = null;
-      this._render();
-    });
+    root.getElementById("closeEdit")?.addEventListener("click", () => { this._editDevice = null; this._render(); });
+    root.getElementById("cancelEdit")?.addEventListener("click", () => { this._editDevice = null; this._render(); });
     root.getElementById("deleteBtn")?.addEventListener("click", () => this._deleteEditDevice());
-    root.getElementById("editForm")?.addEventListener("submit", (e) => {
-      e.preventDefault();
-      this._saveEditForm(e.target);
-    });
+    root.getElementById("editForm")?.addEventListener("submit", (e) => { e.preventDefault(); this._saveEditForm(e.target); });
 
-    // Import modal events
-    root.getElementById("closeImport")?.addEventListener("click", () => {
-      this._showImport = false;
-      this._render();
-    });
-    root.getElementById("cancelImport")?.addEventListener("click", () => {
-      this._showImport = false;
-      this._render();
-    });
+    root.getElementById("closeImport")?.addEventListener("click", () => { this._showImport = false; this._render(); });
+    root.getElementById("cancelImport")?.addEventListener("click", () => { this._showImport = false; this._render(); });
     root.getElementById("exportBtn")?.addEventListener("click", () => this._exportJson());
     root.getElementById("importFile")?.addEventListener("change", (e) => {
       const file = e.target.files?.[0];
