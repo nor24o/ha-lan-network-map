@@ -8,8 +8,10 @@ import html
 import ipaddress
 import logging
 import os
+import random
 import re
 import socket
+import struct
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,10 +22,10 @@ import aiohttp
 _LOGGER = logging.getLogger(__name__)
 
 # In-memory fingerprint cache so background polls don't port-scan every minute.
-# Tuple: (timestamp, open_ports, http_srv, http_title, ptr_hostname, ttl_seconds)
+# Tuple: (timestamp, open_ports, http_srv, http_title, discovered_host, ttl_seconds)
 _FP_CACHE: dict[str, tuple[float, list[int], str, str, str, float]] = {}
 _FP_TTL_SECONDS = 900.0
-_FP_RETRY_TTL_SECONDS = 120.0
+_FP_RETRY_TTL_SECONDS = 90.0
 
 _PING_RTT_RE = re.compile(r"time[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*ms", re.IGNORECASE)
 _USER_DEV_RE = re.compile(
@@ -178,6 +180,125 @@ _OUI_MAP: dict[str, tuple[str, str]] = {
     "00:f6:20": ("media", "Google / Nest Speaker"),
     "50:f5:da": ("media", "Amazon Echo / Fire"),
     "a0:6f:aa": ("media", "LG Smart TV"),
+    "64:bc:0c": ("media", "LG Smart TV"),
+    "cc:2d:8c": ("media", "LG Electronics"),
+    # Samsung Electronics (Galaxy phones, tablets, TVs)
+    "9c:73:b1": ("phone", "Samsung Galaxy"),
+    "00:12:47": ("phone", "Samsung"),
+    "00:15:99": ("phone", "Samsung"),
+    "00:16:32": ("phone", "Samsung"),
+    "00:17:d5": ("phone", "Samsung"),
+    "00:1d:25": ("phone", "Samsung"),
+    "00:21:19": ("phone", "Samsung"),
+    "00:23:39": ("phone", "Samsung"),
+    "00:24:54": ("phone", "Samsung"),
+    "00:26:37": ("phone", "Samsung"),
+    "08:d4:2b": ("phone", "Samsung"),
+    "10:1d:c0": ("phone", "Samsung"),
+    "14:49:e0": ("phone", "Samsung"),
+    "18:3a:2d": ("phone", "Samsung"),
+    "1c:62:b8": ("phone", "Samsung"),
+    "24:4b:81": ("phone", "Samsung"),
+    "28:39:5e": ("phone", "Samsung"),
+    "30:cb:f8": ("phone", "Samsung"),
+    "34:23:ba": ("phone", "Samsung"),
+    "38:01:95": ("phone", "Samsung"),
+    "3c:5a:37": ("phone", "Samsung"),
+    "40:4e:36": ("phone", "Samsung"),
+    "44:78:3e": ("phone", "Samsung"),
+    "48:44:f7": ("phone", "Samsung"),
+    "4c:bc:a5": ("phone", "Samsung"),
+    "50:01:bb": ("phone", "Samsung"),
+    "50:cc:f8": ("phone", "Samsung"),
+    "54:40:ad": ("phone", "Samsung"),
+    "58:c3:8b": ("phone", "Samsung"),
+    "5c:3c:27": ("phone", "Samsung"),
+    "60:a1:0a": ("phone", "Samsung"),
+    "64:b3:10": ("phone", "Samsung"),
+    "6c:f3:73": ("phone", "Samsung"),
+    "70:f9:27": ("phone", "Samsung"),
+    "78:47:1d": ("phone", "Samsung"),
+    "78:ab:bb": ("phone", "Samsung"),
+    "80:18:a7": ("phone", "Samsung"),
+    "84:25:db": ("phone", "Samsung"),
+    "84:38:38": ("phone", "Samsung"),
+    "88:32:9b": ("phone", "Samsung"),
+    "8c:71:f8": ("phone", "Samsung"),
+    "90:18:7c": ("phone", "Samsung"),
+    "94:35:0a": ("phone", "Samsung"),
+    "98:52:b1": ("phone", "Samsung"),
+    "a0:82:1f": ("phone", "Samsung"),
+    "a4:eb:d3": ("phone", "Samsung"),
+    "ac:5f:3e": ("phone", "Samsung"),
+    "b0:72:bf": ("phone", "Samsung"),
+    "b4:79:a7": ("phone", "Samsung"),
+    "b8:57:d8": ("phone", "Samsung"),
+    "bc:14:85": ("phone", "Samsung"),
+    "bc:72:b1": ("phone", "Samsung"),
+    "bc:8c:cd": ("phone", "Samsung"),
+    "c0:bd:d1": ("phone", "Samsung"),
+    "c4:42:02": ("phone", "Samsung"),
+    "c4:57:6e": ("phone", "Samsung"),
+    "c8:ba:94": ("phone", "Samsung"),
+    "cc:07:ab": ("phone", "Samsung"),
+    "d0:22:be": ("phone", "Samsung"),
+    "d0:59:e4": ("phone", "Samsung"),
+    "d4:87:d8": ("phone", "Samsung"),
+    "d8:57:ef": ("phone", "Samsung"),
+    "dc:71:96": ("phone", "Samsung"),
+    "e4:7c:f9": ("phone", "Samsung"),
+    "e8:50:8b": ("phone", "Samsung"),
+    "ec:1f:72": ("phone", "Samsung"),
+    "f0:25:b7": ("phone", "Samsung"),
+    "f4:09:d8": ("phone", "Samsung"),
+    "f4:42:8f": ("phone", "Samsung"),
+    "f8:04:2e": ("phone", "Samsung"),
+    "fc:a1:3e": ("phone", "Samsung"),
+    # Apple
+    "00:1c:b3": ("phone", "Apple Device"),
+    "28:cf:e9": ("phone", "Apple Device"),
+    "3c:15:c2": ("pc", "Apple Mac"),
+    "40:b3:95": ("phone", "Apple Device"),
+    "60:03:08": ("phone", "Apple Device"),
+    "70:56:81": ("phone", "Apple Device"),
+    "7c:d1:c3": ("phone", "Apple Device"),
+    "88:66:a5": ("phone", "Apple Device"),
+    "a4:83:e7": ("pc", "Apple Mac"),
+    "ac:bc:32": ("pc", "Apple Mac"),
+    "b8:e8:56": ("phone", "Apple Device"),
+    "d0:03:4b": ("phone", "Apple Device"),
+    "dc:a9:04": ("phone", "Apple Device"),
+    "f0:18:98": ("phone", "Apple Device"),
+    # Xiaomi / Redmi / POCO / OnePlus / Google
+    "28:6c:07": ("phone", "Xiaomi Device"),
+    "34:ce:00": ("phone", "Xiaomi Device"),
+    "50:64:2b": ("phone", "Xiaomi Device"),
+    "64:cc:2e": ("phone", "Xiaomi Device"),
+    "78:11:dc": ("phone", "Xiaomi Device"),
+    "8c:be:be": ("phone", "Xiaomi Device"),
+    "f8:a4:5f": ("phone", "Xiaomi Device"),
+    "94:65:2d": ("phone", "OnePlus Phone"),
+    "c0:ee:fb": ("phone", "OnePlus Phone"),
+    "3c:28:6d": ("phone", "Google Pixel"),
+    "f4:f5:d8": ("media", "Google / Nest"),
+    # NAS, Cameras, IoT, PCs
+    "00:11:32": ("nas", "Synology NAS"),
+    "90:09:d0": ("nas", "Synology NAS"),
+    "24:5e:be": ("nas", "QNAP NAS"),
+    "ec:71:db": ("camera", "Reolink IP Camera"),
+    "9c:8e:cd": ("camera", "Amcrest / Dahua Camera"),
+    "3c:ef:8c": ("camera", "Dahua IP Camera"),
+    "a0:bd:1d": ("camera", "Dahua IP Camera"),
+    "b0:4e:26": ("iot", "TP-Link Tapo / Kasa"),
+    "54:af:97": ("iot", "TP-Link Tapo / Kasa"),
+    "e8:68:e7": ("iot", "Shelly Smart Device"),
+    "c8:c9:a3": ("iot", "Shelly Smart Device"),
+    "00:1b:21": ("pc", "Intel NIC / PC"),
+    "d8:cb:8a": ("pc", "MSI / PC"),
+    "18:c0:4d": ("pc", "Gigabyte / PC"),
+    "70:85:c2": ("pc", "ASRock / PC"),
+    "a8:a1:59": ("pc", "ASRock / PC"),
+    "00:e0:4c": ("pc", "Realtek / PC"),
 }
 
 
@@ -423,6 +544,216 @@ async def async_probe_ports(
     return sorted(open_ports), best_rtt
 
 
+class _UdpReplyProtocol(asyncio.DatagramProtocol):
+    """Lightweight one-shot UDP protocol for mDNS, LLMNR, and NetBIOS name probes."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, validator: Any = None) -> None:
+        self.future: asyncio.Future[bytes] = loop.create_future()
+        self._validator = validator
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        if self.future.done():
+            return
+        if self._validator is None or self._validator(data):
+            self.future.set_result(data)
+
+    def error_received(self, exc: Exception) -> None:
+        if not self.future.done():
+            self.future.set_result(b"")
+
+
+def _build_dns_ptr_query(ip: str, unicast_response: bool = True, txid: int = 0) -> tuple[bytes, str]:
+    """Build an RFC 1035 / 6762 / 4795 reverse-IP PTR query packet."""
+    parts = ip.split(".")
+    if len(parts) != 4:
+        return b"", ""
+    labels = list(reversed(parts)) + ["in-addr", "arpa"]
+    qname_str = ".".join(labels).lower()
+    qname = b"".join(bytes([len(lbl)]) + lbl.encode("ascii") for lbl in labels) + b"\x00"
+    header = struct.pack("!HHHHHH", txid & 0xFFFF, 0x0000, 1, 0, 0, 0)
+    qclass = 0x8001 if unicast_response else 0x0001
+    return header + qname + struct.pack("!HH", 12, qclass), qname_str
+
+
+def _parse_dns_name(packet: bytes, offset: int) -> tuple[str, int]:
+    """Decode a DNS wire-format domain name with compression-pointer safety."""
+    labels: list[str] = []
+    jumped = False
+    orig_next = offset
+    pos = offset
+    jumps = 0
+    pkt_len = len(packet)
+    while pos < pkt_len and jumps < 16:
+        length = packet[pos]
+        if length == 0:
+            if not jumped:
+                orig_next = pos + 1
+            break
+        if (length & 0xC0) == 0xC0:
+            if pos + 1 >= pkt_len:
+                break
+            ptr = ((length & 0x3F) << 8) | packet[pos + 1]
+            if not jumped:
+                orig_next = pos + 2
+                jumped = True
+            pos = ptr
+            jumps += 1
+            continue
+        pos += 1
+        if pos + length > pkt_len:
+            break
+        labels.append(packet[pos : pos + length].decode("utf-8", errors="ignore"))
+        pos += length
+    return ".".join(labels), orig_next
+
+
+def _parse_dns_ptr_response(packet: bytes, expected_qname: str = "") -> str:
+    """Extract the first matching PTR hostname from a DNS/mDNS/LLMNR response packet."""
+    if len(packet) < 12:
+        return ""
+    try:
+        _, flags, qdcount, ancount, _, _ = struct.unpack("!HHHHHH", packet[:12])
+        if not (flags & 0x8000) or ancount == 0:
+            return ""
+        off = 12
+        for _ in range(qdcount):
+            _, off = _parse_dns_name(packet, off)
+            off += 4
+            if off > len(packet):
+                return ""
+        for _ in range(ancount):
+            rr_name, off = _parse_dns_name(packet, off)
+            if off + 10 > len(packet):
+                break
+            rtype, _, _, rdlength = struct.unpack("!HHIH", packet[off : off + 10])
+            off += 10
+            if off + rdlength > len(packet):
+                break
+            if rtype == 12:  # PTR
+                if not expected_qname or rr_name.rstrip(".").lower() == expected_qname:
+                    target, _ = _parse_dns_name(packet, off)
+                    clean = _clean_hostname(target.rstrip("."))
+                    if clean:
+                        return clean
+            off += rdlength
+    except Exception:
+        pass
+    return ""
+
+
+async def async_mdns_ptr_lookup(ip: str, timeout: float = 0.5) -> str:
+    """Active RFC 6762 mDNS reverse PTR query (direct unicast + multicast QU fallback)."""
+    packet, qname = _build_dns_ptr_query(ip, unicast_response=True, txid=0)
+    if not packet:
+        return ""
+    loop = asyncio.get_running_loop()
+    transport = None
+    try:
+        proto = _UdpReplyProtocol(loop, validator=lambda d: bool(_parse_dns_ptr_response(d, qname)))
+        transport, _ = await loop.create_datagram_endpoint(lambda: proto, family=socket.AF_INET)
+        transport.sendto(packet, (ip, 5353))
+        try:
+            data = await asyncio.wait_for(asyncio.shield(proto.future), timeout=min(0.22, timeout * 0.45))
+            if data:
+                return _parse_dns_ptr_response(data, qname)
+        except asyncio.TimeoutError:
+            pass
+        # Fallback: multicast mDNS query with QU bit so responder unicasts reply back to our ephemeral port
+        try:
+            transport.sendto(packet, ("224.0.0.251", 5353))
+            data = await asyncio.wait_for(proto.future, timeout=max(0.18, timeout * 0.55))
+            if data:
+                return _parse_dns_ptr_response(data, qname)
+        except (asyncio.TimeoutError, OSError):
+            pass
+    except Exception:
+        pass
+    finally:
+        if transport is not None:
+            transport.close()
+    return ""
+
+
+async def async_llmnr_ptr_lookup(ip: str, timeout: float = 0.35) -> str:
+    """Active RFC 4795 LLMNR reverse PTR query on UDP 5355."""
+    txid = random.randint(1, 65534)
+    packet, qname = _build_dns_ptr_query(ip, unicast_response=False, txid=txid)
+    if not packet:
+        return ""
+    loop = asyncio.get_running_loop()
+    transport = None
+    try:
+        proto = _UdpReplyProtocol(loop, validator=lambda d: bool(_parse_dns_ptr_response(d, qname)))
+        transport, _ = await loop.create_datagram_endpoint(lambda: proto, family=socket.AF_INET)
+        transport.sendto(packet, (ip, 5355))
+        data = await asyncio.wait_for(proto.future, timeout=timeout)
+        if data:
+            return _parse_dns_ptr_response(data, qname)
+    except Exception:
+        pass
+    finally:
+        if transport is not None:
+            transport.close()
+    return ""
+
+
+_NBSTAT_QUERY = (
+    b"\xa2\x48\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+    b"\x20" + b"CK" + b"A" * 30 + b"\x00"
+    b"\x00\x21\x00\x01"
+)
+
+
+def _parse_netbios_response(data: bytes) -> str:
+    """Parse unique workstation/server name from a NetBIOS NBSTAT (UDP 137) reply."""
+    if len(data) < 57:
+        return ""
+    try:
+        idx = data.find(b"\x00\x21\x00\x01", 12)
+        if idx == -1 or idx + 11 > len(data):
+            return ""
+        num_names = data[idx + 10]
+        pos = idx + 11
+        fallback = ""
+        for _ in range(num_names):
+            if pos + 18 > len(data):
+                break
+            raw = data[pos : pos + 15].decode("ascii", errors="ignore").strip()
+            suffix = data[pos + 15]
+            flags = struct.unpack("!H", data[pos + 16 : pos + 18])[0]
+            pos += 18
+            if (flags & 0x8000) == 0 and raw:  # unique name (not group/workgroup)
+                cleaned = _clean_hostname(raw)
+                if not cleaned:
+                    continue
+                if suffix == 0x00:
+                    return cleaned
+                if suffix == 0x20 and not fallback:
+                    fallback = cleaned
+        return fallback
+    except Exception:
+        return ""
+
+
+async def async_netbios_name(ip: str, timeout: float = 0.4) -> str:
+    """Query NetBIOS Node Status (UDP 137) for Windows PC, NAS, router, and printer names."""
+    loop = asyncio.get_running_loop()
+    transport = None
+    try:
+        proto = _UdpReplyProtocol(loop)
+        transport, _ = await loop.create_datagram_endpoint(lambda: proto, family=socket.AF_INET)
+        transport.sendto(_NBSTAT_QUERY, (ip, 137))
+        data = await asyncio.wait_for(proto.future, timeout=timeout)
+        if data:
+            return _parse_netbios_response(data)
+    except Exception:
+        pass
+    finally:
+        if transport is not None:
+            transport.close()
+    return ""
+
+
 async def async_reverse_dns(ip: str, timeout: float = 0.45) -> str:
     """Fast bounded PTR lookup in executor so static devices in local DNS get hostnames."""
     loop = asyncio.get_running_loop()
@@ -431,6 +762,17 @@ async def async_reverse_dns(ip: str, timeout: float = 0.45) -> str:
         return _clean_hostname(host)
     except Exception:
         return ""
+
+
+async def async_discover_hostname(ip: str) -> str:
+    """Run mDNS PTR, NetBIOS NBSTAT, LLMNR PTR, and Reverse DNS concurrently and return the best hostname."""
+    mdns_h, nb_h, llmnr_h, dns_h = await asyncio.gather(
+        async_mdns_ptr_lookup(ip),
+        async_netbios_name(ip),
+        async_llmnr_ptr_lookup(ip),
+        async_reverse_dns(ip),
+    )
+    return mdns_h or nb_h or llmnr_h or dns_h
 
 
 async def async_grab_http_hint(session: aiohttp.ClientSession, ip: str, port: int = 80) -> tuple[str, str]:
@@ -636,6 +978,13 @@ async def async_poll_huawei(
 
             if result["devices"] or result["dhcp_pool"] or result["reservations"]:
                 result["ok"] = True
+
+            # Release Huawei login session cleanly so we never exhaust ONT concurrent-session limits
+            try:
+                async with hw_sess.post(f"{base}/logout.cgi", headers=auth_headers):
+                    pass
+            except Exception:
+                pass
     except Exception as err:
         _LOGGER.debug("Huawei poll failed (%s): %s", host, err)
 
@@ -922,14 +1271,19 @@ def _auto_classify(
         return "vm", clean_title or "Container / Service", _pick_best_name(clean_host, clean_title, ip)
     if any(k in hl for k in ("msft", "desktop-", "win-", "laptop", "macbook")) or oui in ("58:ce:2a", "34:02:86"):
         return "pc", "PC / Workstation", _pick_best_name(clean_host, clean_title, f"PC .{oct4_str}")
-    if any(k in hl for k in ("android-dhcp", "iphone", "ipad", "s23", "s20", "poco", "moto-", "galaxy", "pixel", "redmi")):
-        return "phone", "Mobile / Phone", _pick_best_name(clean_host, clean_title, f"Phone .{oct4_str}")
+    if any(k in hl for k in ("android-dhcp", "iphone", "ipad", "s23", "s24", "s25", "s22", "s21", "s20", "sm-s", "sm-g", "sm-a", "sm-f", "samsung", "poco", "moto-", "galaxy", "pixel", "redmi", "oneplus", "xiaomi")):
+        return "phone", vendor_hint or "Mobile / Phone", _pick_best_name(clean_host, clean_title, f"Phone .{oct4_str}")
     if any(k in hl for k in ("server", "nas", "ubuntu", "debian")):
         return "server", "Server / Host", _pick_best_name(clean_host, clean_title, ip)
 
     if oui in _OUI_MAP:
         cat, role = _OUI_MAP[oui]
-        return cat, role, _pick_best_name(clean_host, clean_title, role)
+        fallback_label = f"{role} .{oct4_str}" if cat in ("phone", "pc", "iot", "media") else role
+        return cat, role, _pick_best_name(clean_host, clean_title, fallback_label)
+
+    # Detect locally-administered / randomized Private Wi-Fi MACs (modern phones & tablets)
+    if len(mac) >= 2 and mac[1] in "26ae" and not open_ports:
+        return "phone", vendor_hint or "Private MAC (Mobile)", _pick_best_name(clean_host, clean_title, f"Mobile .{oct4_str}")
 
     try:
         oct4 = int(oct4_str)
@@ -1027,11 +1381,15 @@ async def async_scan_network(
     fallback_nvr: dict[str, Any] | None = None,
     fallback_pve: dict[str, Any] | None = None,
     known_meta: dict[str, dict[str, str]] | None = None,
+    ha_hints: dict[str, dict[str, dict[str, str]]] | None = None,
 ) -> dict[str, Any]:
-    """Run a full async LAN scan with auto-classification and proxy-ARP / Proxmox hierarchy."""
+    """Run a full async LAN scan with auto-classification, mDNS/NetBIOS/HA hints, and proxy-ARP / Proxmox hierarchy."""
     now_iso = datetime.now(timezone.utc).isoformat()
     _, nvr_host = _normalize_base_url(nvr_cfg[0]) if (nvr_cfg and nvr_cfg[0]) else ("", "")
     known_meta = known_meta or {}
+    ha_hints = ha_hints or {}
+    ha_by_mac = ha_hints.get("by_mac", {})
+    ha_by_ip = ha_hints.get("by_ip", {})
 
     subnet_net: ipaddress.IPv4Network | None = None
     try:
@@ -1213,21 +1571,26 @@ async def async_scan_network(
                 if t_try:
                     title = t_try
                     break
-            ptr_host = ""
-            if not hw_data.get("devices", {}).get(ip, {}).get("hostname"):
-                ptr_host = await async_reverse_dns(ip)
-            # If web ports were open but HTTP timed out / gave no title, retry sooner (2m instead of 15m)
-            ttl = _FP_RETRY_TTL_SECONDS if (web_ports and not title) else _FP_TTL_SECONDS
-            # Preserve previously discovered title/PTR if this transient probe missed it
+            discovered_host = ""
+            has_known_host = bool(
+                hw_data.get("devices", {}).get(ip, {}).get("hostname")
+                or ha_by_ip.get(ip, {}).get("hostname")
+            )
+            if not has_known_host or force_fingerprint:
+                discovered_host = await async_discover_hostname(ip)
+            # Preserve previously discovered title/hostname if this transient probe missed it
             if cached:
                 if not title and cached[3]:
                     title = cached[3]
-                if not ptr_host and cached[4]:
-                    ptr_host = cached[4]
+                if not discovered_host and cached[4]:
+                    discovered_host = cached[4]
                 if not srv and cached[2]:
                     srv = cached[2]
-            _FP_CACHE[ip] = (now_mono, ports, srv, title, ptr_host, ttl)
-            fingerprints[ip] = (ports, srv, title, ptr_host)
+            # Retry sooner (90s) if device still has neither hostname nor HTTP title (e.g. phone just joined Wi-Fi)
+            need_quick_retry = (web_ports and not title) or (not discovered_host and not has_known_host and not title)
+            ttl = _FP_RETRY_TTL_SECONDS if need_quick_retry else _FP_TTL_SECONDS
+            _FP_CACHE[ip] = (now_mono, ports, srv, title, discovered_host, ttl)
+            fingerprints[ip] = (ports, srv, title, discovered_host)
 
     await asyncio.gather(*[_fingerprint(ip) for ip in interesting_ips])
 
@@ -1249,13 +1612,18 @@ async def async_scan_network(
             or arp_map.get(ip, "")
             or prev_meta.get("mac", "")
         ).lower()
-        ports, srv, title, ptr_host = fingerprints.get(ip, ([], "", "", ""))
+        ha_hint = ha_by_mac.get(mac) or ha_by_ip.get(ip) or {}
+        ports, srv, title, discovered_host = fingerprints.get(ip, ([], "", "", ""))
         hostname = (
             _clean_hostname(stored.get("hostname", ""))
             or _clean_hostname(hw_dev.get("hostname", ""))
-            or ptr_host
+            or _clean_hostname(ha_hint.get("hostname", ""))
+            or discovered_host
             or _clean_hostname(prev_meta.get("hostname", ""))
         )
+        vendor_parts = [p for p in (ha_hint.get("manufacturer", ""), ha_hint.get("model", "")) if p]
+        ha_role = " · ".join(vendor_parts)
+        vendor_hint = hw_dev.get("vendor_hint", "") or ha_role
 
         auto_cat, auto_role, auto_name = _auto_classify(
             ip=ip,
@@ -1263,7 +1631,7 @@ async def async_scan_network(
             nvr_host=nvr_host,
             mac=mac,
             hostname=hostname,
-            vendor_hint=hw_dev.get("vendor_hint", ""),
+            vendor_hint=vendor_hint,
             nvr_cam=nvr_cam,
             open_ports=ports,
             http_srv=srv,
@@ -1272,12 +1640,17 @@ async def async_scan_network(
 
         pve_guest = pve_data.get("by_mac", {}).get(mac) or pve_data.get("by_ip", {}).get(ip)
 
-        category = stored.get("category") or ("vm" if pve_guest else auto_cat)
+        ha_cat = ha_hint.get("category", "")
+        category = stored.get("category") or ("vm" if pve_guest else (ha_cat if (ha_cat and auto_cat == "client") else auto_cat))
         stored_name = _effective_stored_name(stored, ip)
+        ha_name = str(ha_hint.get("name") or "").strip()
+        if ha_name == ip or ha_name.lower() in _BAD_HOSTNAMES:
+            ha_name = ""
         name = (
             stored_name
             or (nvr_cam.get("name") if nvr_cam else "")
             or (pve_guest.get("name") if pve_guest else "")
+            or ha_name
             or auto_name
             or hostname
             or ip
@@ -1285,7 +1658,7 @@ async def async_scan_network(
         role = stored.get("role") or (
             f"{pve_guest['type']} {pve_guest['vmid']} · {pve_guest['status']}"
             if pve_guest
-            else auto_role
+            else (ha_role or auto_role)
         )
         ip_mode = _resolve_ip_mode(
             ip=ip,

@@ -3,12 +3,16 @@ from __future__ import annotations
 
 from collections import deque
 from datetime import timedelta
+import ipaddress
 import logging
+import socket
 from typing import Any
+from urllib.parse import urlparse
 
 from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
@@ -46,6 +50,55 @@ from .storage import TopologyStore
 
 _LOGGER = logging.getLogger(__name__)
 _NEW_DEV_NOTIF_ID = f"{DOMAIN}_new_devices"
+
+_HA_DOMAIN_CATEGORY: dict[str, str] = {
+    "mobile_app": "phone",
+    "esphome": "iot",
+    "tasmota": "iot",
+    "shelly": "iot",
+    "tuya": "iot",
+    "localtuya": "iot",
+    "wled": "iot",
+    "cast": "media",
+    "webostv": "media",
+    "samsungtv": "media",
+    "apple_tv": "media",
+    "androidtv_remote": "media",
+    "roku": "media",
+    "sonos": "media",
+    "dlna_dmr": "media",
+    "brother": "printer",
+    "ipp": "printer",
+    "synology_dsm": "nas",
+    "qnap": "nas",
+    "truenas": "nas",
+    "onvif": "camera",
+    "hikvision": "camera",
+    "dahua": "camera",
+    "reolink": "camera",
+    "unifi": "network",
+}
+
+
+def _merge_hint(target: dict[str, dict[str, str]], key: str, hint: dict[str, str]) -> None:
+    if not key:
+        return
+    existing = target.get(key, {})
+    merged = dict(existing)
+    for field in ("name", "hostname", "manufacturer", "model", "category"):
+        val = str(hint.get(field) or "").strip()
+        if val and not merged.get(field):
+            merged[field] = val
+    if merged:
+        target[key] = merged
+
+
+def _infer_ha_category(dev: dr.DeviceEntry) -> str:
+    for ident_domain, _ in dev.identifiers:
+        cat = _HA_DOMAIN_CATEGORY.get(str(ident_domain).lower())
+        if cat:
+            return cat
+    return ""
 
 
 class LanNetworkMapCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -240,8 +293,127 @@ class LanNetworkMapCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.async_set_updated_data(next_data)
         return next_data
 
+    async def _async_collect_ha_hints(self) -> dict[str, dict[str, dict[str, str]]]:
+        """Collect zero-packet device names & hostnames from HA Device Registry, trackers, Mobile App, and Zeroconf."""
+        by_mac: dict[str, dict[str, str]] = {}
+        by_ip: dict[str, dict[str, str]] = {}
+
+        subnet_net: ipaddress.IPv4Network | None = None
+        try:
+            subnet_net = ipaddress.IPv4Network(self.subnet, strict=False)
+        except ValueError:
+            subnet_net = None
+
+        def _valid_lan_ip(raw: str) -> str:
+            val = str(raw or "").strip()
+            if not val:
+                return ""
+            try:
+                addr = ipaddress.IPv4Address(val)
+                if subnet_net is None or addr in subnet_net:
+                    return str(addr)
+            except ValueError:
+                pass
+            return ""
+
+        # 1. Home Assistant Device Registry (MAC connections & configuration_url IPs)
+        dev_reg = None
+        try:
+            dev_reg = dr.async_get(self.hass)
+            for dev in dev_reg.devices.values():
+                if any(ident[0] == DOMAIN for ident in dev.identifiers):
+                    continue
+                name = (dev.name_by_user or dev.name or "").strip()
+                mfr = (dev.manufacturer or "").strip()
+                model = (dev.model or "").strip()
+                cat = _infer_ha_category(dev)
+                if not (name or mfr or model):
+                    continue
+                hint = {"name": name, "manufacturer": mfr, "model": model, "category": cat}
+                for conn_type, conn_val in dev.connections:
+                    if conn_type in (dr.CONNECTION_NETWORK_MAC, "mac"):
+                        try:
+                            mac = dr.format_mac(conn_val).lower()
+                            _merge_hint(by_mac, mac, hint)
+                        except Exception:
+                            pass
+                if dev.configuration_url:
+                    try:
+                        host = urlparse(dev.configuration_url).hostname or ""
+                        ip = _valid_lan_ip(host)
+                        if ip:
+                            _merge_hint(by_ip, ip, hint)
+                    except Exception:
+                        pass
+        except Exception as err:
+            _LOGGER.debug("HA device_registry hint collection failed: %s", err)
+
+        # 2. Companion App IP sensors (e.g. sensor.*_wifi_ip_address) & device_tracker entities
+        try:
+            ent_reg = er.async_get(self.hass)
+            for st in self.hass.states.async_all():
+                eid = st.entity_id
+                attrs = st.attributes
+                if eid.startswith("device_tracker."):
+                    mac_raw = attrs.get("mac") or attrs.get("mac_address") or ""
+                    ip_raw = _valid_lan_ip(attrs.get("ip") or attrs.get("ip_address") or "")
+                    host_raw = _clean_hostname(attrs.get("host_name") or attrs.get("hostname") or "")
+                    fname = str(attrs.get("friendly_name") or "").strip()
+                    hint = {"name": fname, "hostname": host_raw}
+                    if mac_raw:
+                        try:
+                            _merge_hint(by_mac, dr.format_mac(str(mac_raw)).lower(), hint)
+                        except Exception:
+                            pass
+                    if ip_raw:
+                        _merge_hint(by_ip, ip_raw, hint)
+                elif eid.startswith("sensor.") and ("ip_address" in eid or eid.endswith("_ip")):
+                    ip_val = _valid_lan_ip(st.state)
+                    if not ip_val or dev_reg is None:
+                        continue
+                    ent = ent_reg.async_get(eid)
+                    if not ent or not ent.device_id:
+                        continue
+                    dev = dev_reg.async_get(ent.device_id)
+                    if not dev or any(ident[0] == DOMAIN for ident in dev.identifiers):
+                        continue
+                    name = (dev.name_by_user or dev.name or "").strip()
+                    mfr = (dev.manufacturer or "").strip()
+                    model = (dev.model or "").strip()
+                    cat = _infer_ha_category(dev)
+                    _merge_hint(by_ip, ip_val, {"name": name, "manufacturer": mfr, "model": model, "category": cat})
+        except Exception as err:
+            _LOGGER.debug("HA entity/tracker hint collection failed: %s", err)
+
+        # 3. Home Assistant built-in Zeroconf (mDNS) cache
+        try:
+            from homeassistant.components import zeroconf as ha_zc
+
+            zc = await ha_zc.async_get_instance(self.hass)
+            cache_dict = getattr(getattr(zc, "cache", None), "cache", None)
+            if isinstance(cache_dict, dict):
+                for records in list(cache_dict.values()):
+                    for rec in list(records):
+                        # DNS Type A = 1 (IPv4 address record)
+                        if getattr(rec, "type", None) != 1:
+                            continue
+                        addr_bytes = getattr(rec, "address", None)
+                        if not isinstance(addr_bytes, (bytes, bytearray)) or len(addr_bytes) != 4:
+                            continue
+                        ip_str = _valid_lan_ip(socket.inet_ntoa(bytes(addr_bytes)))
+                        if not ip_str:
+                            continue
+                        rec_name = _clean_hostname(str(getattr(rec, "name", "")).rstrip("."))
+                        if rec_name:
+                            _merge_hint(by_ip, ip_str, {"hostname": rec_name})
+        except Exception as err:
+            _LOGGER.debug("HA zeroconf cache hint collection failed: %s", err)
+
+        return {"by_mac": by_mac, "by_ip": by_ip}
+
     async def _async_update_data(self) -> dict[str, Any]:
         session = async_get_clientsession(self.hass, verify_ssl=False)
+        ha_hints = await self._async_collect_ha_hints()
         hw_host = str(self._cfg(CONF_HUAWEI_HOST, "")).strip()
         hw_user = str(self._cfg(CONF_HUAWEI_USER, "")).strip()
         hw_pass = str(self._cfg(CONF_HUAWEI_PASS, "")).strip()
@@ -267,6 +439,7 @@ class LanNetworkMapCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             fallback_nvr=self._nvr_cache if nvr_host else None,
             fallback_pve=self._pve_cache if pve_host else None,
             known_meta=self._known_meta,
+            ha_hints=ha_hints,
         )
 
         cache_blob = result.pop("_cache", {})

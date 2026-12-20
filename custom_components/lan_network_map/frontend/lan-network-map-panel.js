@@ -1,6 +1,6 @@
-/* LAN Network Map v1.8.0 — Home Assistant Sidebar Panel
+/* LAN Network Map v1.9.0 — Home Assistant Sidebar Panel
  * Compact multi-column expandable Topology Map, touch pan & pinch-zoom,
- * mobile-first responsive UI, New Device alerts & history, full device naming, IP Zone editor.
+ * mobile-first responsive UI, New Device alerts & history, mDNS/NetBIOS/HA auto-naming, IP Zone editor.
  */
 
 const CATEGORY_META = {
@@ -1948,13 +1948,16 @@ class LanNetworkMapPanel extends HTMLElement {
           ${shown.map((d) => {
             const meta = CATEGORY_META[d.category] || CATEGORY_META.client;
             const ago = this._timeAgo(d.first_seen);
+            const dispName = this._displayName(d);
+            const titleLabel = dispName === d.ip && d.role ? d.role : dispName;
             return `
               <div class="new-item-row">
                 <div class="new-item-info">
                   <span class="new-pill">NEW</span>
-                  <strong class="new-item-name">${esc(this._displayName(d))}</strong>
-                  <span class="ip-chip">${esc(d.ip)}</span>
+                  <strong class="new-item-name">${esc(titleLabel)}</strong>
+                  ${titleLabel !== d.ip ? `<span class="ip-chip">${esc(d.ip)}</span>` : ""}
                   <span class="cat-pill" style="background:${meta.soft};color:${meta.color}">${meta.icon} ${esc(meta.label)}</span>
+                  ${d.role && titleLabel !== d.role ? `<span class="new-time">${esc(d.role)}</span>` : ""}
                   ${d.mac ? `<span class="mono">${esc(d.mac)}</span>` : ""}
                   ${ago ? `<span class="new-time">joined ${esc(ago)}</span>` : ""}
                 </div>
