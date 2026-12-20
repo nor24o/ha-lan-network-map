@@ -1,6 +1,7 @@
 """Persistent topology storage for LAN Network Map."""
 from __future__ import annotations
 
+import ipaddress
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -26,11 +27,12 @@ class TopologyStore:
         if isinstance(loaded, dict):
             devices = loaded.get("devices")
             zones = loaded.get("zones")
-            groups = loaded.get("groups")
+            # Preserve an intentionally empty groups list instead of resetting defaults on restart
+            has_groups_key = "groups" in loaded and isinstance(loaded.get("groups"), list)
             self._data = {
                 "devices": devices if isinstance(devices, dict) else {},
                 "zones": zones if isinstance(zones, list) and zones else list(DEFAULT_ZONES),
-                "groups": groups if isinstance(groups, list) and groups else list(DEFAULT_GROUPS),
+                "groups": loaded["groups"] if has_groups_key else list(DEFAULT_GROUPS),
             }
         return self._data
 
@@ -53,28 +55,60 @@ class TopologyStore:
         """Persist current topology to .storage."""
         await self._store.async_save(self._data)
 
-    async def async_upsert_device(self, device: dict[str, Any]) -> dict[str, Any]:
-        """Insert or update a device entry keyed by IP."""
+    async def async_upsert_device(self, device: dict[str, Any], old_ip: str | None = None) -> dict[str, Any]:
+        """Insert or update a device entry keyed by IP (with optional IP migration)."""
         ip = str(device.get("ip", "")).strip()
         if not ip:
             raise ValueError("Device IP is required")
+        try:
+            ipaddress.IPv4Address(ip)
+        except ValueError as err:
+            raise ValueError(f"Invalid IPv4 address: {ip}") from err
 
-        existing = self._data["devices"].get(ip, {})
+        old_key = str(old_ip or "").strip()
+        existing = self._data["devices"].get(ip) or (
+            self._data["devices"].get(old_key, {}) if old_key and old_key != ip else {}
+        )
+
+        raw_name = str(device.get("name", existing.get("name", ""))).strip()
+        # Don't freeze a bare IP as a custom name override — allow auto-discovery to fill it in
+        stored_name = "" if raw_name == ip else raw_name
+
+        ch_raw = device.get("channel", existing.get("channel"))
+        channel: int | None = None
+        if ch_raw is not None and str(ch_raw).strip() != "":
+            try:
+                ch_int = int(ch_raw)
+                if 1 <= ch_int <= 64:
+                    channel = ch_int
+            except (TypeError, ValueError):
+                channel = None
+
         merged = {
             "ip": ip,
-            "name": str(device.get("name", existing.get("name", ip))).strip() or ip,
+            "name": stored_name,
             "hostname": str(device.get("hostname", existing.get("hostname", ""))).strip(),
             "mac": str(device.get("mac", existing.get("mac", ""))).strip().lower(),
-            "category": str(device.get("category", existing.get("category", "client"))).strip().lower(),
+            "category": str(device.get("category", existing.get("category", "client"))).strip().lower() or "client",
             "role": str(device.get("role", existing.get("role", ""))).strip(),
             "parent_ip": str(device.get("parent_ip", existing.get("parent_ip", ""))).strip(),
             "group_id": str(device.get("group_id", existing.get("group_id", ""))).strip(),
-            "ip_mode": str(device.get("ip_mode", existing.get("ip_mode", "static"))).strip(),
-            "channel": device.get("channel", existing.get("channel")),
+            "ip_mode": str(device.get("ip_mode", existing.get("ip_mode", "static"))).strip().lower() or "static",
+            "channel": channel,
             "web_url": str(device.get("web_url", existing.get("web_url", ""))).strip(),
             "notes": str(device.get("notes", existing.get("notes", ""))).strip(),
             "pinned": bool(device.get("pinned", existing.get("pinned", True))),
         }
+        if merged["parent_ip"] == ip:
+            merged["parent_ip"] = ""
+
+        if old_key and old_key != ip and old_key in self._data["devices"]:
+            del self._data["devices"][old_key]
+            # Repoint children whose parent_ip pointed to the migrated IP
+            for dev in self._data["devices"].values():
+                if dev.get("parent_ip") == old_key:
+                    dev["parent_ip"] = ip
+
         self._data["devices"][ip] = merged
         await self.async_save()
         return merged
@@ -90,13 +124,27 @@ class TopologyStore:
     async def async_set_zones(self, zones: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Replace IP zone definitions."""
         cleaned: list[dict[str, Any]] = []
+        seen: set[str] = set()
         for idx, z in enumerate(zones):
+            name = str(z.get("name") or "").strip()
+            if not name:
+                continue
+            start = max(1, min(254, int(z.get("start", 1))))
+            end = max(1, min(254, int(z.get("end", 254))))
+            if start > end:
+                start, end = end, start
+            zid = str(z.get("id") or "").strip().lower()
+            if not zid:
+                zid = "".join(ch if ch.isalnum() else "_" for ch in name.lower()).strip("_") or f"zone_{idx}"
+            if zid in seen:
+                zid = f"{zid}_{idx}"
+            seen.add(zid)
             cleaned.append(
                 {
-                    "id": str(z.get("id") or f"zone_{idx}"),
-                    "name": str(z.get("name") or f"Zone {idx + 1}"),
-                    "start": max(1, min(254, int(z.get("start", 1)))),
-                    "end": max(1, min(254, int(z.get("end", 254)))),
+                    "id": zid,
+                    "name": name,
+                    "start": start,
+                    "end": end,
                     "color": str(z.get("color") or "#64748b"),
                 }
             )
@@ -105,7 +153,7 @@ class TopologyStore:
         return self._data["zones"]
 
     async def async_set_groups(self, groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Replace custom group/location definitions."""
+        """Replace custom group/location definitions and clean up deleted group references."""
         cleaned: list[dict[str, Any]] = []
         seen: set[str] = set()
         for idx, g in enumerate(groups):
@@ -126,6 +174,9 @@ class TopologyStore:
                 }
             )
         self._data["groups"] = cleaned
+        for dev in self._data["devices"].values():
+            if dev.get("group_id") and dev["group_id"] not in seen:
+                dev["group_id"] = ""
         await self.async_save()
         return self._data["groups"]
 
@@ -145,16 +196,21 @@ class TopologyStore:
         for dev in raw_list:
             if isinstance(dev, dict) and dev.get("ip"):
                 ip = str(dev["ip"]).strip()
+                try:
+                    ipaddress.IPv4Address(ip)
+                except ValueError:
+                    continue
+                raw_name = str(dev.get("name", "")).strip()
                 self._data["devices"][ip] = {
                     "ip": ip,
-                    "name": str(dev.get("name", ip)).strip() or ip,
+                    "name": "" if raw_name == ip else raw_name,
                     "hostname": str(dev.get("hostname", "")).strip(),
                     "mac": str(dev.get("mac", "")).strip().lower(),
-                    "category": str(dev.get("category", "client")).strip().lower(),
+                    "category": str(dev.get("category", "client")).strip().lower() or "client",
                     "role": str(dev.get("role", "")).strip(),
                     "parent_ip": str(dev.get("parent_ip", "")).strip(),
                     "group_id": str(dev.get("group_id", "")).strip(),
-                    "ip_mode": str(dev.get("ip_mode", "static")).strip(),
+                    "ip_mode": str(dev.get("ip_mode", "static")).strip().lower() or "static",
                     "channel": dev.get("channel"),
                     "web_url": str(dev.get("web_url", "")).strip(),
                     "notes": str(dev.get("notes", "")).strip(),

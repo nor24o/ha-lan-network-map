@@ -65,6 +65,10 @@ class LanDeviceConnectivitySensor(CoordinatorEntity[LanNetworkMapCoordinator], B
         return (self.coordinator.data or {}).get("devices", {}).get(self._ip, {})
 
     @property
+    def available(self) -> bool:
+        return super().available and self._ip in (self.coordinator.data or {}).get("devices", {})
+
+    @property
     def name(self) -> str:
         dev = self._dev()
         return f"LAN {dev.get('name') or self._ip}"
@@ -101,8 +105,10 @@ class LanDeviceConnectivitySensor(CoordinatorEntity[LanNetworkMapCoordinator], B
             "category": dev.get("category", ""),
             "role": dev.get("role", ""),
             "parent_ip": dev.get("parent_ip", ""),
+            "group_id": dev.get("group_id", ""),
             "ip_mode": dev.get("ip_mode", ""),
             "latency_ms": dev.get("latency_ms"),
+            "uptime_pct": dev.get("uptime_pct"),
             "last_seen": dev.get("last_seen"),
             "web_url": dev.get("web_url", ""),
         }

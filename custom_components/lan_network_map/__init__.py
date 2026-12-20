@@ -41,14 +41,14 @@ class NvrSnapshotProxyView(HomeAssistantView):
     async def get(self, request: web.Request, channel: str) -> web.Response:
         hass: HomeAssistant = request.app["hass"]
         coord: LanNetworkMapCoordinator | None = hass.data.get(DOMAIN, {}).get("coordinator")
-        if coord is None or not channel.isdigit():
+        if coord is None or not channel.isdigit() or not (1 <= int(channel) <= 64):
             return web.Response(status=404, text="Not available")
 
         host, user, pw = coord.nvr_config
         if not (host and user and pw):
             return web.Response(status=404, text="NVR not configured")
 
-        session = async_get_clientsession(hass)
+        session = async_get_clientsession(hass, verify_ssl=False)
         img = await async_fetch_nvr_snapshot(session, host, user, pw, int(channel))
         if not img:
             return web.Response(status=502, text="Snapshot unavailable")

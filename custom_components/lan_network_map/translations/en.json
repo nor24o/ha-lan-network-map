@@ -21,11 +21,19 @@
         }
       }
     },
+    "error": {
+      "invalid_subnet": "Enter a valid IPv4 subnet CIDR (e.g. 192.168.100.0/24).",
+      "invalid_gateway": "Enter a valid IPv4 gateway address (e.g. 192.168.100.1)."
+    },
     "abort": {
       "already_configured": "LAN Network Map is already configured."
     }
   },
   "options": {
+    "error": {
+      "invalid_subnet": "Enter a valid IPv4 subnet CIDR (e.g. 192.168.100.0/24).",
+      "invalid_gateway": "Enter a valid IPv4 gateway address (e.g. 192.168.100.1)."
+    },
     "step": {
       "init": {
         "title": "LAN Network Map Options",

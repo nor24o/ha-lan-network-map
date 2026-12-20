@@ -67,7 +67,7 @@ class LanSummarySensor(CoordinatorEntity[LanNetworkMapCoordinator], SensorEntity
         if self._metric == "cameras_online":
             return sum(1 for d in devices if d.get("category") == "camera" and d.get("online"))
         if self._metric == "network_gear_online":
-            return sum(1 for d in devices if d.get("category") == "network" and d.get("online"))
+            return sum(1 for d in devices if d.get("category") in ("network", "bridge") and d.get("online"))
         return 0
 
     @property

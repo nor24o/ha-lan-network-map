@@ -1,9 +1,10 @@
-"""Async LAN scanner with auto-classification, Huawei ONT, and Dahua NVR pollers."""
+"""Async LAN scanner with auto-classification, Huawei ONT, Dahua NVR, and Proxmox pollers."""
 from __future__ import annotations
 
 import asyncio
 import base64
 import hashlib
+import html
 import ipaddress
 import logging
 import os
@@ -18,9 +19,11 @@ import aiohttp
 
 _LOGGER = logging.getLogger(__name__)
 
-# 15-minute in-memory fingerprint cache so background polls don't port-scan every minute
-_FP_CACHE: dict[str, tuple[float, list[int], str, str]] = {}
+# In-memory fingerprint cache so background polls don't port-scan every minute.
+# Tuple: (timestamp, open_ports, http_srv, http_title, ptr_hostname, ttl_seconds)
+_FP_CACHE: dict[str, tuple[float, list[int], str, str, str, float]] = {}
 _FP_TTL_SECONDS = 900.0
+_FP_RETRY_TTL_SECONDS = 120.0
 
 _PING_RTT_RE = re.compile(r"time[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*ms", re.IGNORECASE)
 _USER_DEV_RE = re.compile(
@@ -33,20 +36,95 @@ _DHCP_STATIC_RE = re.compile(
     r'new stDhcp\("[^"]*\.(\d+)","(\d+)","([^"]+)","([^"]+)"\)'
 )
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_HEX_ESC_RE = re.compile(r"\\x([0-9a-fA-F]{2})")
+_MAC_LIKE_RE = re.compile(r"^(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}$|^[0-9a-f]{12}$", re.IGNORECASE)
+_IP_LIKE_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+_GENERIC_HOST_RE = re.compile(
+    r"^(?:esp[_-][0-9a-f]{4,}|espressif|android-[0-9a-f]{6,}|host-\d+|dhcp-\d+|client-\d+|pc-\d+|unknown.*)$",
+    re.IGNORECASE,
+)
+
+_BAD_HOSTNAMES = {
+    "",
+    "--",
+    "-",
+    "*",
+    "?",
+    "unknown",
+    "none",
+    "null",
+    "n/a",
+    "na",
+    "localhost",
+    "localhost.localdomain",
+    "device",
+    "host",
+    "client",
+    "android",
+    "dhcp",
+    "default",
+    "0.0.0.0",
+}
 
 _BAD_TITLES = {
     "",
     "index",
+    "index of /",
     "error",
+    "400 bad request",
     "401 unauthorized",
     "403 forbidden",
     "404 not found",
+    "500 internal server error",
+    "502 bad gateway",
+    "503 service unavailable",
+    "301 moved permanently",
+    "302 found",
+    "moved permanently",
+    "document moved",
+    "object moved",
     "unauthorized",
     "forbidden",
     "login incorrect",
     "login",
+    "log in",
+    "sign in",
     "document error: unauthorized",
     "waiting...",
+    "please wait",
+    "please wait...",
+    "loading",
+    "loading...",
+    "redirect",
+    "redirecting",
+    "redirecting...",
+    "welcome",
+    "home",
+    "web",
+    "webpage",
+    "web page",
+    "web service",
+    "web management",
+    "net surveillance web",
+    "netsurveillance web",
+    "ip camera",
+    "network camera",
+    "admin",
+    "administration",
+    "status",
+    "overview",
+    "configuration",
+    "setup",
+    "settings",
+    "untitled",
+    "default",
+    "router",
+    "gateway",
+    "device",
+    "luci",
+    "luci - lua configuration interface",
+    "openwrt",
+    "dd-wrt",
 }
 
 # Public IEEE vendor OUI prefixes (first 3 bytes lowercase)
@@ -103,24 +181,74 @@ _OUI_MAP: dict[str, tuple[str, str]] = {
 }
 
 
+def _normalize_base_url(host: str, default_scheme: str = "http", default_port: int | None = None) -> tuple[str, str]:
+    """Normalize a user-provided host/URL into (base_url, bare_host_ip)."""
+    raw = str(host or "").strip().rstrip("/")
+    if not raw:
+        return "", ""
+    scheme = default_scheme
+    rest = raw
+    if "://" in raw:
+        scheme_part, rest = raw.split("://", 1)
+        if scheme_part.lower() in ("http", "https"):
+            scheme = scheme_part.lower()
+    authority = rest.split("/", 1)[0].strip()
+    bare_host = authority.split(":", 1)[0].strip()
+    if default_port and ":" not in authority:
+        base_url = f"{scheme}://{authority}:{default_port}"
+    else:
+        base_url = f"{scheme}://{authority}"
+    return base_url, bare_host
+
+
 def _unescape_hw(text: str) -> str:
-    return (
-        text.replace("\\x2e", ".")
-        .replace("\\x3a", ":")
-        .replace("\\x2d", "-")
-        .replace("\\x5f", "_")
-        .replace("\\x20", " ")
-    )
+    """Decode Huawei JS \\xHH escapes cleanly."""
+    return _HEX_ESC_RE.sub(lambda m: chr(int(m.group(1), 16)), text or "")
+
+
+def _clean_hostname(raw: str) -> str:
+    """Sanitize discovered hostnames and filter placeholder junk like '--' or raw MAC/IP."""
+    h = html.unescape(re.sub(r"\s+", " ", str(raw or ""))).strip()
+    if h.endswith(".local") or h.endswith(".lan") or h.endswith(".home") or h.endswith(".arpa"):
+        h = h.rsplit(".", 1)[0].strip()
+    hl = h.lower()
+    if not h or hl in _BAD_HOSTNAMES or _MAC_LIKE_RE.match(h) or _IP_LIKE_RE.match(h):
+        return ""
+    if all(ch in "-_*?. " for ch in h):
+        return ""
+    return h
 
 
 def _clean_title(title: str) -> str:
-    t = re.sub(r"\s+", " ", title or "").strip()
+    """Sanitize HTTP <title> / realm strings, decoding HTML entities and dropping error/generic pages."""
+    t = html.unescape(re.sub(r"\s+", " ", str(title or ""))).strip()
+    t = re.sub(r"\s*[-–—|:]\s*LuCI$", "", t, flags=re.IGNORECASE).strip()
+    t = re.sub(r"\s*\(build\s+\d+\)\s*[-–—]\s*Info$", "", t, flags=re.IGNORECASE).strip()
+    t = re.sub(r"^LuCI\s*[-–—]\s*", "", t, flags=re.IGNORECASE).strip()
     tl = t.lower()
-    if tl in _BAD_TITLES or tl.startswith("401 ") or tl.startswith("403 ") or tl.startswith("404 "):
+    if (
+        not t
+        or tl in _BAD_TITLES
+        or re.match(r"^(?:30[12]|40[0134]|50[0234])\b", tl)
+        or tl.startswith("error ")
+        or _IP_LIKE_RE.match(t)
+        or len(t) > 72
+    ):
         return ""
-    t = re.sub(r"\s*-\s*LuCI$", "", t, flags=re.IGNORECASE).strip()
-    t = re.sub(r"\s*\(build\s+\d+\)\s*-\s*Info$", "", t, flags=re.IGNORECASE).strip()
     return t
+
+
+def _pick_best_name(hostname: str, http_title: str, fallback: str) -> str:
+    """Pick the most reliable human-readable device name without letting generic strings override real names."""
+    h = _clean_hostname(hostname)
+    t = _clean_title(http_title)
+    if h and not _GENERIC_HOST_RE.match(h):
+        return h
+    if t:
+        return t
+    if h:
+        return h
+    return fallback
 
 
 def _ip_in_range(ip: str, start: str, end: str) -> bool:
@@ -174,16 +302,30 @@ async def async_ping_burst(ip: str, count: int = 5) -> dict[str, Any]:
     }
 
 
-def send_wake_on_lan(mac: str) -> bool:
+def send_wake_on_lan(mac: str, subnet_cidr: str = "") -> bool:
     """Send a Wake-on-LAN magic packet over UDP broadcast port 9 (zero dependencies)."""
     clean = re.sub(r"[^0-9a-fA-F]", "", mac or "")
     if len(clean) != 12:
         return False
     packet = bytes.fromhex("FF" * 6 + clean * 16)
+    targets: list[str] = ["255.255.255.255"]
+    if subnet_cidr:
+        try:
+            bcast = str(ipaddress.ip_network(subnet_cidr, strict=False).broadcast_address)
+            if bcast not in targets:
+                targets.insert(0, bcast)
+        except ValueError:
+            pass
+    sent_any = False
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        sock.sendto(packet, ("255.255.255.255", 9))
-    return True
+        for target in targets:
+            try:
+                sock.sendto(packet, (target, 9))
+                sent_any = True
+            except OSError as err:
+                _LOGGER.debug("WoL broadcast to %s failed: %s", target, err)
+    return sent_any
 
 
 async def async_fetch_nvr_snapshot(
@@ -196,12 +338,17 @@ async def async_fetch_nvr_snapshot(
     """On-demand single JPEG snapshot fetch from Dahua NVR (never polled in background)."""
     if not host or not username or not password:
         return None
-    url = f"http://{host}/cgi-bin/snapshot.cgi?channel={int(channel)}"
+    base, _ = _normalize_base_url(host, default_scheme="http")
+    uri = f"/cgi-bin/snapshot.cgi?channel={int(channel)}"
+    url = f"{base}{uri}"
     t = aiohttp.ClientTimeout(total=6)
     try:
-        async with session.get(url, timeout=t) as r1:
+        async with session.get(url, timeout=t, ssl=False) as r1:
             if r1.status == 200:
-                return await r1.read()
+                data = await r1.read()
+                if len(data) > 500:
+                    return data
+                return None
             if r1.status != 401:
                 return None
             www = r1.headers.get("WWW-Authenticate", "")
@@ -219,7 +366,6 @@ async def async_fetch_nvr_snapshot(
         nonce = _extract("nonce")
         qop = _extract("qop")
         opaque = _extract("opaque")
-        uri = f"/cgi-bin/snapshot.cgi?channel={int(channel)}"
         ha1 = hashlib.md5(f"{username}:{realm}:{password}".encode()).hexdigest()
         ha2 = hashlib.md5(f"GET:{uri}".encode()).hexdigest()
         cnonce = hashlib.md5(str(time.time()).encode()).hexdigest()[:16]
@@ -237,7 +383,7 @@ async def async_fetch_nvr_snapshot(
         if opaque:
             auth += f', opaque="{opaque}"'
 
-        async with session.get(url, headers={"Authorization": auth}, timeout=t) as r2:
+        async with session.get(url, headers={"Authorization": auth}, timeout=t, ssl=False) as r2:
             if r2.status == 200:
                 data = await r2.read()
                 if len(data) > 500:
@@ -250,6 +396,7 @@ async def async_fetch_nvr_snapshot(
 async def async_probe_ports(
     ip: str,
     ports: tuple[int, ...] = (53, 80, 81, 443, 554, 22, 8123, 9100, 6668, 8000, 8006, 8080, 3000, 9000, 8096, 21116),
+    timeout: float = 0.5,
 ) -> tuple[list[int], float | None]:
     """Quick concurrent TCP port probe for classification & ICMP fallback."""
     open_ports: list[int] = []
@@ -259,7 +406,7 @@ async def async_probe_ports(
         nonlocal best_rtt
         start = time.monotonic()
         try:
-            _, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout=0.5)
+            _, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout=timeout)
             rtt = round((time.monotonic() - start) * 1000, 1)
             open_ports.append(port)
             if best_rtt is None or rtt < best_rtt:
@@ -276,16 +423,27 @@ async def async_probe_ports(
     return sorted(open_ports), best_rtt
 
 
-async def async_grab_http_hint(session: aiohttp.ClientSession, ip: str, port: int = 80) -> tuple[str, str]:
-    """Fetch HTTP Server header and clean <title> / auth realm for auto-identification."""
+async def async_reverse_dns(ip: str, timeout: float = 0.45) -> str:
+    """Fast bounded PTR lookup in executor so static devices in local DNS get hostnames."""
+    loop = asyncio.get_running_loop()
     try:
-        t = aiohttp.ClientTimeout(total=1.5)
-        async with session.get(f"http://{ip}:{port}/", timeout=t, allow_redirects=True) as resp:
+        host, _, _ = await asyncio.wait_for(loop.run_in_executor(None, socket.gethostbyaddr, ip), timeout=timeout)
+        return _clean_hostname(host)
+    except Exception:
+        return ""
+
+
+async def async_grab_http_hint(session: aiohttp.ClientSession, ip: str, port: int = 80) -> tuple[str, str]:
+    """Fetch HTTP/HTTPS Server header and clean <title> / auth realm for auto-identification."""
+    scheme = "https" if port in (443, 8006) else "http"
+    try:
+        t = aiohttp.ClientTimeout(total=1.6)
+        async with session.get(f"{scheme}://{ip}:{port}/", timeout=t, allow_redirects=True, ssl=False) as resp:
             srv = resp.headers.get("Server", "").strip()
             realm = resp.headers.get("WWW-Authenticate", "").strip()
             body = await resp.text(errors="ignore")
             title = ""
-            m = _TITLE_RE.search(body[:4096])
+            m = _TITLE_RE.search(body[:8192])
             if m:
                 title = _clean_title(m.group(1))
             if not title and realm:
@@ -294,9 +452,9 @@ async def async_grab_http_hint(session: aiohttp.ClientSession, ip: str, port: in
                     title = _clean_title(rm.group(1))
             if not title and port == 80 and ("luci" in body.lower() or "openwrt" in body.lower() or resp.status in (200, 403)):
                 try:
-                    async with session.get(f"http://{ip}/cgi-bin/luci/", timeout=t) as lr:
+                    async with session.get(f"http://{ip}/cgi-bin/luci/", timeout=t, ssl=False) as lr:
                         lbody = await lr.text(errors="ignore")
-                        lm = _TITLE_RE.search(lbody[:4096])
+                        lm = _TITLE_RE.search(lbody[:8192])
                         if lm:
                             title = _clean_title(lm.group(1))
                 except Exception:
@@ -325,6 +483,33 @@ def read_linux_arp_table() -> dict[str, str]:
     return arp_map
 
 
+async def async_read_reachable_neighbors() -> set[str]:
+    """Return IPs actively REACHABLE in Linux neighbor table (catches firewalled hosts that answer ARP)."""
+    reachable: set[str] = set()
+    if os.name == "nt":
+        return reachable
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ip",
+            "-4",
+            "neigh",
+            "show",
+            "nud",
+            "reachable",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+        if proc.returncode == 0:
+            for line in stdout.decode(errors="ignore").splitlines():
+                parts = line.split()
+                if parts and _IP_LIKE_RE.match(parts[0]):
+                    reachable.add(parts[0])
+    except Exception:
+        pass
+    return reachable
+
+
 async def async_poll_huawei(
     host: str,
     username: str,
@@ -340,11 +525,15 @@ async def async_poll_huawei(
     if not host or not username or not password:
         return result
 
-    base = f"http://{host}"
+    base, _ = _normalize_base_url(host, default_scheme="http")
     timeout = aiohttp.ClientTimeout(total=6)
     try:
+        # TCPConnector(ssl=False) avoids blocking load_default_certs inside HA's event loop
+        connector = aiohttp.TCPConnector(ssl=False)
         async with aiohttp.ClientSession(
-            cookie_jar=aiohttp.DummyCookieJar(), timeout=timeout
+            cookie_jar=aiohttp.DummyCookieJar(),
+            connector=connector,
+            timeout=timeout,
         ) as hw_sess:
             init_headers = {"Cookie": "body:Language:english:id=-1"}
             async with hw_sess.get(f"{base}/asp/GetRandCount.asp", headers=init_headers) as r:
@@ -385,20 +574,37 @@ async def async_poll_huawei(
                         if not ip or ip == "0.0.0.0":
                             continue
                         mac = m.group(2).strip().lower()
-                        ip_type = m.group(4).strip()
-                        vendor = m.group(5).strip()
+                        if mac == "00:00:00:00:00:00":
+                            mac = ""
+                        ip_type = m.group(4).strip().lower()
+                        vendor_raw = m.group(5).strip()
+                        vendor = "" if vendor_raw in ("--", "-", "*", "unknown") else vendor_raw
                         status = m.group(6).strip()
-                        hostname = m.group(9).strip()
+                        hostname = _clean_hostname(m.group(9))
+
                         existing = result["devices"].get(ip)
-                        if not existing or (status == "Online" and existing.get("hw_status") != "Online"):
+                        if not existing:
                             result["devices"][ip] = {
                                 "ip": ip,
                                 "mac": mac,
-                                "ip_mode": ip_type.lower() if ip_type else "",
+                                "ip_mode": ip_type if ip_type in ("static", "dhcp") else "",
                                 "hostname": hostname,
-                                "vendor_hint": "" if vendor == "--" else vendor,
+                                "vendor_hint": vendor,
                                 "hw_status": status,
                             }
+                        else:
+                            # Merge best non-empty fields instead of wiping a valid hostname/MAC
+                            prefer_new = status == "Online" and existing.get("hw_status") != "Online"
+                            if prefer_new:
+                                existing["hw_status"] = status
+                            if mac and (prefer_new or not existing.get("mac")):
+                                existing["mac"] = mac
+                            if hostname and (prefer_new or not existing.get("hostname")):
+                                existing["hostname"] = hostname
+                            if vendor and (prefer_new or not existing.get("vendor_hint")):
+                                existing["vendor_hint"] = vendor
+                            if ip_type in ("static", "dhcp") and (prefer_new or not existing.get("ip_mode")):
+                                existing["ip_mode"] = ip_type
 
             # 2. DHCP Pool Range
             async with hw_sess.get(
@@ -446,7 +652,7 @@ async def _digest_get(
     """Perform an HTTP GET with RFC 2617 Digest Auth (pure stdlib MD5)."""
     t = aiohttp.ClientTimeout(total=timeout)
     try:
-        async with session.get(url, timeout=t) as r1:
+        async with session.get(url, timeout=t, ssl=False) as r1:
             if r1.status == 200:
                 return await r1.text(errors="ignore")
             if r1.status != 401:
@@ -489,7 +695,7 @@ async def _digest_get(
         if opaque:
             auth += f', opaque="{opaque}"'
 
-        async with session.get(url, headers={"Authorization": auth}, timeout=t) as r2:
+        async with session.get(url, headers={"Authorization": auth}, timeout=t, ssl=False) as r2:
             if r2.status == 200:
                 return await r2.text(errors="ignore")
     except Exception as err:
@@ -504,11 +710,12 @@ async def async_poll_dahua_nvr(
     password: str,
 ) -> dict[str, Any]:
     """Poll Dahua NVR for camera channels, titles, and IP mappings."""
-    result: dict[str, Any] = {"ok": False, "channels": {}, "by_ip": {}}
+    result: dict[str, Any] = {"ok": False, "channels": {}, "by_ip": {}, "host_ip": ""}
     if not host or not username or not password:
         return result
 
-    base = f"http://{host}"
+    base, host_ip = _normalize_base_url(host, default_scheme="http")
+    result["host_ip"] = host_ip
     titles_raw = await _digest_get(
         session,
         f"{base}/cgi-bin/configManager.cgi?action=getConfig&name=ChannelTitle",
@@ -529,14 +736,20 @@ async def async_poll_dahua_nvr(
         for line in titles_raw.splitlines():
             m = re.match(r"table\.ChannelTitle\[(\d+)\]\.Name=(.+)", line.strip())
             if m:
-                titles[int(m.group(1)) + 1] = m.group(2).strip()
+                val = html.unescape(m.group(2).strip())
+                if val and val.lower() not in ("--", "unknown"):
+                    titles[int(m.group(1)) + 1] = val
 
     remotes: dict[int, dict[str, Any]] = {}
     if remote_raw:
         for line in remote_raw.splitlines():
+            sline = line.strip()
             m = re.match(
-                r"table\.RemoteDevice\.uuid:System_CONFIG_NETCAMERA_INFO_(\d+)\.([^=]+)=(.*)",
-                line.strip(),
+                r"table\.RemoteDevice\.(?:uuid:System_CONFIG_NETCAMERA_INFO_|uuid:)(\d+)\.([^=]+)=(.*)",
+                sline,
+            ) or re.match(
+                r"table\.RemoteDevice\[(\d+)\]\.([^=]+)=(.*)",
+                sline,
             )
             if m:
                 ch = int(m.group(1)) + 1
@@ -545,11 +758,16 @@ async def async_poll_dahua_nvr(
                 remotes.setdefault(ch, {"channel": ch})[key] = val
 
     for ch, info in remotes.items():
-        ip = info.get("Address", "")
-        if not ip or ip == "192.168.0.0":
+        ip = info.get("Address", "").strip()
+        if not ip or ip in ("0.0.0.0", "192.168.0.0"):
             continue
-        cam_name = titles.get(ch) or info.get("VideoInputs[0].Name") or f"Camera {ch}"
-        model = info.get("Name", "")
+        title_ch = titles.get(ch, "")
+        vid_name = info.get("VideoInputs[0].Name", "").strip()
+        if title_ch.lower() in ("", "ipc", f"channel{ch}", f"channel {ch}", f"ch{ch}") and vid_name:
+            cam_name = vid_name
+        else:
+            cam_name = title_ch or vid_name or f"Camera {ch}"
+        model = info.get("Name", "").strip()
         entry = {
             "channel": ch,
             "ip": ip,
@@ -565,6 +783,7 @@ async def async_poll_dahua_nvr(
 
 
 async def async_poll_proxmox(
+    session: aiohttp.ClientSession,
     host: str,
     token_id: str,
     token_secret: str,
@@ -574,64 +793,63 @@ async def async_poll_proxmox(
     if not host or not token_id or not token_secret:
         return result
 
-    host_clean = host.replace("https://", "").replace("http://", "").strip("/")
-    host_ip = host_clean.split(":")[0]
-    base = f"https://{host_clean}" if ":" in host_clean else f"https://{host_clean}:8006"
+    base, host_ip = _normalize_base_url(host, default_scheme="https", default_port=8006)
     result["host_ip"] = host_ip
     headers = {"Authorization": f"PVEAPIToken={token_id}={token_secret}"}
     timeout = aiohttp.ClientTimeout(total=8)
 
     try:
-        async with aiohttp.ClientSession(timeout=timeout) as pve_sess:
-            async with pve_sess.get(
-                f"{base}/api2/json/cluster/resources?type=vm",
-                headers=headers,
-                ssl=False,
-            ) as r:
-                if r.status != 200:
-                    _LOGGER.debug("Proxmox poll HTTP %s for %s", r.status, base)
-                    return result
-                payload = await r.json()
+        async with session.get(
+            f"{base}/api2/json/cluster/resources?type=vm",
+            headers=headers,
+            timeout=timeout,
+            ssl=False,
+        ) as r:
+            if r.status != 200:
+                _LOGGER.debug("Proxmox poll HTTP %s for %s", r.status, base)
+                return result
+            payload = await r.json()
 
-            vms = payload.get("data", []) if isinstance(payload, dict) else []
-            mac_re = re.compile(r"([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})")
-            ip_re = re.compile(r"\bip=([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)")
+        vms = payload.get("data", []) if isinstance(payload, dict) else []
+        mac_re = re.compile(r"([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})")
+        ip_re = re.compile(r"\bip=([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)")
 
-            async def _fetch_guest(vm: dict[str, Any]) -> None:
-                node = vm.get("node")
-                vmid = vm.get("vmid")
-                vtype = vm.get("type")  # "lxc" or "qemu"
-                vname = str(vm.get("name") or f"{vtype}-{vmid}")
-                vstatus = str(vm.get("status") or "unknown")
-                if not node or not vmid or vtype not in ("lxc", "qemu"):
-                    return
-                entry = {
-                    "vmid": vmid,
-                    "name": vname,
-                    "type": vtype.upper(),
-                    "status": vstatus,
-                    "node": node,
-                }
-                try:
-                    async with pve_sess.get(
-                        f"{base}/api2/json/nodes/{node}/{vtype}/{vmid}/config",
-                        headers=headers,
-                        ssl=False,
-                    ) as cr:
-                        if cr.status == 200:
-                            cfg = (await cr.json()).get("data", {})
-                            for k, val in cfg.items():
-                                if not k.startswith("net") or not isinstance(val, str):
-                                    continue
-                                for mm in mac_re.findall(val):
-                                    result["by_mac"][mm.lower()] = entry
-                                for im in ip_re.findall(val):
-                                    result["by_ip"][im] = entry
-                except Exception:
-                    pass
+        async def _fetch_guest(vm: dict[str, Any]) -> None:
+            node = vm.get("node")
+            vmid = vm.get("vmid")
+            vtype = vm.get("type")  # "lxc" or "qemu"
+            vname = str(vm.get("name") or f"{vtype}-{vmid}").strip()
+            vstatus = str(vm.get("status") or "unknown")
+            if not node or not vmid or vtype not in ("lxc", "qemu"):
+                return
+            entry = {
+                "vmid": vmid,
+                "name": vname,
+                "type": vtype.upper(),
+                "status": vstatus,
+                "node": node,
+            }
+            try:
+                async with session.get(
+                    f"{base}/api2/json/nodes/{node}/{vtype}/{vmid}/config",
+                    headers=headers,
+                    timeout=timeout,
+                    ssl=False,
+                ) as cr:
+                    if cr.status == 200:
+                        cfg = (await cr.json()).get("data", {})
+                        for k, val in cfg.items():
+                            if not k.startswith("net") or not isinstance(val, str):
+                                continue
+                            for mm in mac_re.findall(val):
+                                result["by_mac"][mm.lower()] = entry
+                            for im in ip_re.findall(val):
+                                result["by_ip"][im] = entry
+            except Exception:
+                pass
 
-            await asyncio.gather(*[_fetch_guest(vm) for vm in vms])
-            result["ok"] = True
+        await asyncio.gather(*[_fetch_guest(vm) for vm in vms])
+        result["ok"] = True
     except Exception as err:
         _LOGGER.debug("Proxmox poll failed (%s): %s", host, err)
 
@@ -651,72 +869,76 @@ def _auto_classify(
     http_title: str,
 ) -> tuple[str, str, str]:
     """Return (category, auto_role, auto_name) using gateway, NVR, OUI, hostname, ports & HTTP hints."""
+    clean_host = _clean_hostname(hostname)
+    clean_title = _clean_title(http_title)
+
     if ip == gateway_ip:
-        return "network", "Main Router / Gateway", http_title or "Main Router"
+        return "network", "Main Router / Gateway", _pick_best_name(clean_host, clean_title, "Main Router")
     if nvr_host and ip == nvr_host:
-        return "nvr", "Dahua NVR / Recorder", "Dahua NVR"
+        return "nvr", "Dahua NVR / Recorder", _pick_best_name(clean_host, clean_title, "Dahua NVR")
     if nvr_cam:
         role = f"Ch {nvr_cam['channel']} · {nvr_cam.get('model', '')}".strip(" ·")
         return "camera", role, nvr_cam.get("name") or f"Camera {nvr_cam['channel']}"
 
-    hl = f"{hostname} {vendor_hint} {http_srv} {http_title}".lower()
+    hl = f"{clean_host} {vendor_hint} {http_srv} {clean_title}".lower()
     oui = mac[:8].lower() if len(mac) >= 8 else ""
+    oct4_str = ip.split(".")[-1]
 
     if 8123 in open_ports or "home assistant" in hl:
         return "vm" if oui == "bc:24:11" or (len(mac) >= 2 and mac[1] in "26ae") else "server", "Home Assistant", "Home Assistant"
     if 8006 in open_ports or "proxmox" in hl:
-        return "server", "Proxmox Host", hostname or "Proxmox"
+        return "server", "Proxmox Host", _pick_best_name(clean_host, clean_title, "Proxmox")
     if any(k in hl for k in ("openmediavault", "synology", "truenas", "qnap", "unraid")):
-        return "nas", http_title or "NAS / Storage", http_title or hostname or "NAS"
+        return "nas", clean_title or "NAS / Storage", _pick_best_name(clean_host, clean_title, "NAS")
     if 21116 in open_ports or "rustdesk" in hl:
-        return "vm" if oui == "bc:24:11" else "server", "RustDesk Server", hostname or "RustDesk Server"
+        return "vm" if oui == "bc:24:11" else "server", "RustDesk Server", _pick_best_name(clean_host, clean_title, "RustDesk Server")
     if 53 in open_ports and (3000 in open_ports or 80 in open_ports or 443 in open_ports):
-        return "vm" if oui == "bc:24:11" else "server", http_title or "DNS / AdGuard Home", http_title or hostname or "AdGuard / DNS"
+        return "vm" if oui == "bc:24:11" else "server", clean_title or "DNS / AdGuard Home", _pick_best_name(clean_host, clean_title, "AdGuard / DNS")
     if 81 in open_ports and ("nginx" in hl or "proxy" in hl or oui == "bc:24:11"):
-        return "vm" if oui == "bc:24:11" else "server", http_title or "Nginx Proxy Manager", http_title or hostname or f"Proxy .{ip.split('.')[-1]}"
+        return "vm" if oui == "bc:24:11" else "server", clean_title or "Nginx Proxy Manager", _pick_best_name(clean_host, clean_title, f"Proxy .{oct4_str}")
     if 9100 in open_ports or any(k in hl for k in ("brother", "laserjet", "epson", "canon printer", "printer")):
-        return "printer", http_title or "Network Printer", http_title or hostname or "Printer"
+        return "printer", clean_title or "Network Printer", _pick_best_name(clean_host, clean_title, "Printer")
     if 554 in open_ports or 8000 in open_ports or "app-webs" in hl or "ezipc" in hl:
-        return "camera", "IP Camera", hostname or f"Camera .{ip.split('.')[-1]}"
+        return "camera", "IP Camera", _pick_best_name(clean_host, clean_title, f"Camera .{oct4_str}")
     if 6668 in open_ports:
-        return "iot", "Tuya Local IoT", hostname or f"Tuya .{ip.split('.')[-1]}"
+        return "iot", "Tuya Local IoT", _pick_best_name(clean_host, clean_title, f"Tuya .{oct4_str}")
 
     if any(k in hl for k in ("ap-link", "rt-ac", "openwrt", "padavan", "bridge", "repeater")) or oui in ("b0:6e:bf", "2c:56:dc"):
-        label = http_title or hostname or _OUI_MAP.get(oui, ("bridge", "Wi-Fi Bridge"))[1]
-        return "bridge", http_title or "Wi-Fi Bridge / Repeater", label
+        fallback = _OUI_MAP.get(oui, ("bridge", "Wi-Fi Bridge"))[1]
+        return "bridge", clean_title or "Wi-Fi Bridge / Repeater", _pick_best_name(clean_host, clean_title, fallback)
 
     if any(k in hl for k in ("cisco-ios", "cisco ap", "dd-wrt", "ddwrt", "luci", "tp-link", "wr841", "deco", "router webserver")):
-        label = http_title or hostname or _OUI_MAP.get(oui, ("network", "Network AP"))[1]
-        return "network", http_title or _OUI_MAP.get(oui, ("network", "Network Device"))[1], label
+        fallback = _OUI_MAP.get(oui, ("network", "Network AP"))[1]
+        return "network", clean_title or _OUI_MAP.get(oui, ("network", "Network Device"))[1], _pick_best_name(clean_host, clean_title, fallback)
 
     if any(k in hl for k in ("google-home", "lgwebos", "chromecast", "appletv", "roku", "firetv", "sonos", "echo")):
-        return "media", http_title or _OUI_MAP.get(oui, ("media", "Media / TV"))[1], hostname or http_title or "Media Device"
+        return "media", clean_title or _OUI_MAP.get(oui, ("media", "Media / TV"))[1], _pick_best_name(clean_host, clean_title, "Media Device")
     if any(k in hl for k in ("esp", "wled", "openbk", "tasmota", "shelly", "tuya", "lwip", "bobcat", "lorahub", "relay", "powermeter", "staircase", "clock")):
-        return "iot", http_title or "Smart Home / IoT", http_title or hostname or ip
+        return "iot", clean_title or "Smart Home / IoT", _pick_best_name(clean_host, clean_title, ip)
     if oui == "bc:24:11":
-        vm_name = http_title or hostname or f"VM / LXC .{ip.split('.')[-1]}"
-        return "vm", f"Proxmox VM · {http_title}" if http_title else "Proxmox VM / LXC", vm_name
+        vm_name = _pick_best_name(clean_host, clean_title, f"VM / LXC .{oct4_str}")
+        return "vm", f"Proxmox VM · {clean_title}" if clean_title else "Proxmox VM / LXC", vm_name
     if any(k in hl for k in ("meshcentral", "portainer", "grafana", "jellyfin", "plex", "docker")):
-        return "vm", http_title or "Container / Service", http_title or hostname or ip
+        return "vm", clean_title or "Container / Service", _pick_best_name(clean_host, clean_title, ip)
     if any(k in hl for k in ("msft", "desktop-", "win-", "laptop", "macbook")) or oui in ("58:ce:2a", "34:02:86"):
-        return "pc", "PC / Workstation", hostname or f"PC .{ip.split('.')[-1]}"
+        return "pc", "PC / Workstation", _pick_best_name(clean_host, clean_title, f"PC .{oct4_str}")
     if any(k in hl for k in ("android-dhcp", "iphone", "ipad", "s23", "s20", "poco", "moto-", "galaxy", "pixel", "redmi")):
-        return "phone", "Mobile / Phone", hostname or f"Phone .{ip.split('.')[-1]}"
+        return "phone", "Mobile / Phone", _pick_best_name(clean_host, clean_title, f"Phone .{oct4_str}")
     if any(k in hl for k in ("server", "nas", "ubuntu", "debian")):
-        return "server", "Server / Host", hostname or ip
+        return "server", "Server / Host", _pick_best_name(clean_host, clean_title, ip)
 
     if oui in _OUI_MAP:
         cat, role = _OUI_MAP[oui]
-        return cat, role, hostname or http_title or role
+        return cat, role, _pick_best_name(clean_host, clean_title, role)
 
     try:
-        oct4 = int(ip.split(".")[-1])
+        oct4 = int(oct4_str)
         if 1 <= oct4 <= 15 and (80 in open_ports or 443 in open_ports or 22 in open_ports):
-            return "network", "Network Device", hostname or http_title or f"Net .{oct4}"
+            return "network", "Network Device", _pick_best_name(clean_host, clean_title, f"Net .{oct4}")
     except ValueError:
         pass
 
-    return "client", vendor_hint or "LAN Client", hostname or ip
+    return "client", vendor_hint or "LAN Client", _pick_best_name(clean_host, clean_title, ip)
 
 
 def _resolve_ip_mode(
@@ -746,6 +968,51 @@ def _resolve_ip_mode(
     return "dhcp"
 
 
+def _effective_stored_name(stored: dict[str, Any], ip: str) -> str:
+    """Only treat stored name as a manual override if it's real and not just a bare IP placeholder."""
+    raw = str(stored.get("name") or "").strip()
+    if not raw or raw == ip or raw.lower() in _BAD_HOSTNAMES:
+        return ""
+    return raw
+
+
+def apply_auto_parenting(
+    devices: dict[str, dict[str, Any]],
+    gateway_ip: str,
+    proxmox_host_ip: str = "",
+) -> None:
+    """Auto-link proxy-ARP bridge children and Proxmox VMs/LXCs without overwriting manual parent links."""
+    mac_to_net_ip: dict[str, str] = {}
+    for ip, dev in sorted(
+        devices.items(),
+        key=lambda kv: [int(x) for x in kv[0].split(".") if x.isdigit()],
+    ):
+        if dev.get("category") in ("network", "bridge") and dev.get("mac") and ip != gateway_ip:
+            mac_to_net_ip.setdefault(dev["mac"].lower(), ip)
+
+    for ip, dev in devices.items():
+        mac = (dev.get("mac") or "").lower()
+        if not dev.get("parent_ip") and mac in mac_to_net_ip:
+            bridge_ip = mac_to_net_ip[mac]
+            if bridge_ip != ip:
+                dev["parent_ip"] = bridge_ip
+
+    proxmox_ip = proxmox_host_ip or next(
+        (
+            ip
+            for ip, dev in devices.items()
+            if dev.get("category") == "server" and "proxmox" in f"{dev.get('name', '')} {dev.get('role', '')}".lower()
+        ),
+        "",
+    )
+    if proxmox_ip and proxmox_ip in devices:
+        for ip, dev in devices.items():
+            if ip == proxmox_ip or dev.get("parent_ip"):
+                continue
+            if dev.get("category") == "vm" or (dev.get("mac") or "").lower().startswith("bc:24:11"):
+                dev["parent_ip"] = proxmox_ip
+
+
 async def async_scan_network(
     session: aiohttp.ClientSession,
     subnet_cidr: str,
@@ -756,10 +1023,29 @@ async def async_scan_network(
     nvr_cfg: tuple[str, str, str] | None = None,
     proxmox_cfg: tuple[str, str, str] | None = None,
     force_fingerprint: bool = False,
+    fallback_hw: dict[str, Any] | None = None,
+    fallback_nvr: dict[str, Any] | None = None,
+    fallback_pve: dict[str, Any] | None = None,
+    known_meta: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Run a full async LAN scan with auto-classification and proxy-ARP / Proxmox hierarchy."""
     now_iso = datetime.now(timezone.utc).isoformat()
-    nvr_host = nvr_cfg[0] if nvr_cfg else ""
+    _, nvr_host = _normalize_base_url(nvr_cfg[0]) if (nvr_cfg and nvr_cfg[0]) else ("", "")
+    known_meta = known_meta or {}
+
+    subnet_net: ipaddress.IPv4Network | None = None
+    try:
+        subnet_net = ipaddress.IPv4Network(subnet_cidr, strict=False)
+    except ValueError:
+        subnet_net = None
+
+    def _in_subnet(ip: str) -> bool:
+        if subnet_net is None:
+            return True
+        try:
+            return ipaddress.IPv4Address(ip) in subnet_net
+        except ValueError:
+            return False
 
     hw_task = (
         async_poll_huawei(*huawei_cfg)
@@ -769,22 +1055,72 @@ async def async_scan_network(
     nvr_task = (
         async_poll_dahua_nvr(session, *nvr_cfg)
         if nvr_cfg and all(nvr_cfg)
-        else asyncio.sleep(0, result={"ok": False, "channels": {}, "by_ip": {}})
+        else asyncio.sleep(0, result={"ok": False, "channels": {}, "by_ip": {}, "host_ip": nvr_host})
     )
     pve_task = (
-        async_poll_proxmox(*proxmox_cfg)
+        async_poll_proxmox(session, *proxmox_cfg)
         if proxmox_cfg and all(proxmox_cfg)
         else asyncio.sleep(0, result={"ok": False, "by_mac": {}, "by_ip": {}, "host_ip": ""})
     )
-    hw_data, nvr_data, pve_data = await asyncio.gather(hw_task, nvr_task, pve_task)
+    hw_live, nvr_live, pve_live = await asyncio.gather(hw_task, nvr_task, pve_task)
+
+    # Preserve last-known good enrichment both on full poll timeouts AND per-device
+    # when a single host briefly disappears from Huawei/NVR/Proxmox tables.
+    hw_ok = bool(hw_live.get("ok"))
+    nvr_ok = bool(nvr_live.get("ok"))
+    pve_ok = bool(pve_live.get("ok"))
+
+    if hw_ok and fallback_hw:
+        merged_hw_devs = dict(fallback_hw.get("devices", {}))
+        for ip, info in hw_live.get("devices", {}).items():
+            prev = merged_hw_devs.get(ip, {})
+            merged_hw_devs[ip] = {
+                **prev,
+                **info,
+                "hostname": info.get("hostname") or prev.get("hostname", ""),
+                "mac": info.get("mac") or prev.get("mac", ""),
+                "vendor_hint": info.get("vendor_hint") or prev.get("vendor_hint", ""),
+            }
+        hw_data = {
+            "ok": True,
+            "devices": merged_hw_devs,
+            "dhcp_pool": hw_live.get("dhcp_pool") or fallback_hw.get("dhcp_pool"),
+            "reservations": {**fallback_hw.get("reservations", {}), **hw_live.get("reservations", {})},
+        }
+    else:
+        hw_data = hw_live if hw_ok else (fallback_hw or hw_live)
+
+    if nvr_ok and fallback_nvr:
+        nvr_data = {
+            "ok": True,
+            "host_ip": nvr_live.get("host_ip") or fallback_nvr.get("host_ip", ""),
+            "channels": {**fallback_nvr.get("channels", {}), **nvr_live.get("channels", {})},
+            "by_ip": {**fallback_nvr.get("by_ip", {}), **nvr_live.get("by_ip", {})},
+        }
+    else:
+        nvr_data = nvr_live if nvr_ok else (fallback_nvr or nvr_live)
+
+    if pve_ok and fallback_pve:
+        pve_data = {
+            "ok": True,
+            "host_ip": pve_live.get("host_ip") or fallback_pve.get("host_ip", ""),
+            "by_mac": {**fallback_pve.get("by_mac", {}), **pve_live.get("by_mac", {})},
+            "by_ip": {**fallback_pve.get("by_ip", {}), **pve_live.get("by_ip", {})},
+        }
+    else:
+        pve_data = pve_live if pve_ok else (fallback_pve or pve_live)
 
     # Filter out ancient offline dynamic DHCP entries from Huawei's historical cache
+    live_hw_devs = hw_live.get("devices", {}) if hw_ok else hw_data.get("devices", {})
     active_hw_ips = {
         ip
-        for ip, info in hw_data.get("devices", {}).items()
-        if info.get("hw_status") == "Online"
-        or info.get("ip_mode") == "static"
-        or ip in hw_data.get("reservations", {})
+        for ip, info in live_hw_devs.items()
+        if _in_subnet(ip)
+        and (
+            info.get("hw_status") == "Online"
+            or info.get("ip_mode") == "static"
+            or ip in hw_data.get("reservations", {})
+        )
     }
 
     priority_ips: set[str] = (
@@ -796,14 +1132,9 @@ async def async_scan_network(
     )
 
     target_ips: set[str] = set(priority_ips) | active_hw_ips
-    if auto_discover:
-        try:
-            net = ipaddress.ip_network(subnet_cidr, strict=False)
-            if net.num_addresses <= 512:
-                for host in net.hosts():
-                    target_ips.add(str(host))
-        except ValueError:
-            pass
+    if auto_discover and subnet_net is not None and subnet_net.num_addresses <= 512:
+        for host in subnet_net.hosts():
+            target_ips.add(str(host))
 
     sem = asyncio.Semaphore(24)
 
@@ -814,7 +1145,7 @@ async def async_scan_network(
                 # Retry once on Wi-Fi jitter, then TCP fallback
                 online, rtt = await async_ping_host(ip, timeout=1.2)
                 if not online:
-                    ports, prtt = await async_probe_ports(ip, (80, 443, 554, 22, 8123))
+                    ports, prtt = await async_probe_ports(ip, (80, 443, 445, 554, 22, 8123, 9100, 62078))
                     if ports:
                         return ip, True, prtt
             return ip, online, rtt
@@ -824,7 +1155,31 @@ async def async_scan_network(
         ip: (online, rtt) for ip, online, rtt in probe_results
     }
 
-    arp_map = read_linux_arp_table()
+    # Filter kernel ARP & neighbor tables to the configured subnet so HAOS Docker bridge IPs don't leak in
+    arp_map = {ip: mac for ip, mac in read_linux_arp_table().items() if _in_subnet(ip)}
+    reachable_neigh = {ip for ip in await async_read_reachable_neighbors() if _in_subnet(ip)}
+
+    # Second-chance detection for firewalled hosts (Windows PCs, phones, printers) that drop ICMP
+    # but answered ARP during our sweep or are listed Online on the router.
+    fallback_candidates = (set(arp_map.keys()) | active_hw_ips) - {
+        ip for ip, (on, _) in live_map.items() if on
+    }
+    if fallback_candidates:
+        fb_sem = asyncio.Semaphore(16)
+
+        async def _tcp_or_arp_check(ip: str) -> None:
+            if ip in reachable_neigh:
+                # Host actively answered ARP just now; try quick TCP for latency, still mark online
+                async with fb_sem:
+                    _, prtt = await async_probe_ports(ip, (80, 443, 445, 135, 62078, 8008, 9100), timeout=0.35)
+                live_map[ip] = (True, prtt)
+                return
+            async with fb_sem:
+                ports, prtt = await async_probe_ports(ip, (80, 443, 445, 135, 22, 554, 62078, 8008, 9100, 6668), timeout=0.4)
+                if ports:
+                    live_map[ip] = (True, prtt)
+
+        await asyncio.gather(*[_tcp_or_arp_check(ip) for ip in fallback_candidates])
 
     interesting_ips = (
         priority_ips
@@ -834,32 +1189,45 @@ async def async_scan_network(
     )
 
     fp_sem = asyncio.Semaphore(16)
-    fingerprints: dict[str, tuple[list[int], str, str]] = {}
+    fingerprints: dict[str, tuple[list[int], str, str, str]] = {}
     now_mono = time.monotonic()
 
     async def _fingerprint(ip: str) -> None:
         if not live_map.get(ip, (False, None))[0]:
             cached = _FP_CACHE.get(ip)
             if cached:
-                fingerprints[ip] = (cached[1], cached[2], cached[3])
+                fingerprints[ip] = (cached[1], cached[2], cached[3], cached[4])
             return
         cached = _FP_CACHE.get(ip)
-        if cached and not force_fingerprint and (now_mono - cached[0]) < _FP_TTL_SECONDS:
-            fingerprints[ip] = (cached[1], cached[2], cached[3])
+        if cached and not force_fingerprint and (now_mono - cached[0]) < cached[5]:
+            fingerprints[ip] = (cached[1], cached[2], cached[3], cached[4])
             return
         async with fp_sem:
             ports, _ = await async_probe_ports(ip)
             srv, title = ("", "")
-            for web_port in (81, 3000, 8123, 8080, 9000, 8096, 80):
-                if web_port in ports:
-                    s_try, t_try = await async_grab_http_hint(session, ip, web_port)
-                    if not srv and s_try:
-                        srv = s_try
-                    if t_try:
-                        title = t_try
-                        break
-            _FP_CACHE[ip] = (now_mono, ports, srv, title)
-            fingerprints[ip] = (ports, srv, title)
+            web_ports = [p for p in (81, 3000, 8123, 8080, 9000, 8096, 80, 8006, 443) if p in ports]
+            for web_port in web_ports:
+                s_try, t_try = await async_grab_http_hint(session, ip, web_port)
+                if not srv and s_try:
+                    srv = s_try
+                if t_try:
+                    title = t_try
+                    break
+            ptr_host = ""
+            if not hw_data.get("devices", {}).get(ip, {}).get("hostname"):
+                ptr_host = await async_reverse_dns(ip)
+            # If web ports were open but HTTP timed out / gave no title, retry sooner (2m instead of 15m)
+            ttl = _FP_RETRY_TTL_SECONDS if (web_ports and not title) else _FP_TTL_SECONDS
+            # Preserve previously discovered title/PTR if this transient probe missed it
+            if cached:
+                if not title and cached[3]:
+                    title = cached[3]
+                if not ptr_host and cached[4]:
+                    ptr_host = cached[4]
+                if not srv and cached[2]:
+                    srv = cached[2]
+            _FP_CACHE[ip] = (now_mono, ports, srv, title, ptr_host, ttl)
+            fingerprints[ip] = (ports, srv, title, ptr_host)
 
     await asyncio.gather(*[_fingerprint(ip) for ip in interesting_ips])
 
@@ -873,9 +1241,21 @@ async def async_scan_network(
         nvr_cam = nvr_data.get("by_ip", {}).get(ip, {})
         online, rtt = live_map.get(ip, (False, None))
 
-        mac = stored.get("mac") or hw_dev.get("mac") or reservations.get(ip, "") or arp_map.get(ip, "")
-        hostname = stored.get("hostname") or hw_dev.get("hostname") or ""
-        ports, srv, title = fingerprints.get(ip, ([], "", ""))
+        prev_meta = known_meta.get(ip, {})
+        mac = (
+            stored.get("mac")
+            or hw_dev.get("mac")
+            or reservations.get(ip, "")
+            or arp_map.get(ip, "")
+            or prev_meta.get("mac", "")
+        ).lower()
+        ports, srv, title, ptr_host = fingerprints.get(ip, ([], "", "", ""))
+        hostname = (
+            _clean_hostname(stored.get("hostname", ""))
+            or _clean_hostname(hw_dev.get("hostname", ""))
+            or ptr_host
+            or _clean_hostname(prev_meta.get("hostname", ""))
+        )
 
         auto_cat, auto_role, auto_name = _auto_classify(
             ip=ip,
@@ -893,8 +1273,9 @@ async def async_scan_network(
         pve_guest = pve_data.get("by_mac", {}).get(mac) or pve_data.get("by_ip", {}).get(ip)
 
         category = stored.get("category") or ("vm" if pve_guest else auto_cat)
+        stored_name = _effective_stored_name(stored, ip)
         name = (
-            stored.get("name")
+            stored_name
             or (nvr_cam.get("name") if nvr_cam else "")
             or (pve_guest.get("name") if pve_guest else "")
             or auto_name
@@ -930,15 +1311,13 @@ async def async_scan_network(
             auto_url = f"http://{ip}"
         elif 8080 in ports:
             auto_url = f"http://{ip}:8080"
-        elif 3000 in ports:
-            auto_url = f"http://{ip}:3000"
         elif 9000 in ports:
             auto_url = f"http://{ip}:9000"
         elif 8096 in ports:
             auto_url = f"http://{ip}:8096"
         elif 443 in ports:
             auto_url = f"https://{ip}"
-        elif category in ("network", "server", "printer", "nvr", "camera"):
+        elif category in ("network", "bridge", "server", "nas", "printer", "nvr", "camera"):
             auto_url = f"http://{ip}"
 
         devices[ip] = {
@@ -962,33 +1341,7 @@ async def async_scan_network(
             "last_seen": now_iso if online else stored.get("last_seen"),
         }
 
-    # 1. Auto-link devices sharing a proxy-ARP Wi-Fi bridge's MAC under that bridge
-    mac_to_net_ip: dict[str, str] = {}
-    for ip, dev in sorted(devices.items(), key=lambda kv: [int(x) for x in kv[0].split(".") if x.isdigit()]):
-        if dev["category"] in ("network", "bridge") and dev["mac"] and ip != gateway_ip:
-            mac_to_net_ip.setdefault(dev["mac"], ip)
-
-    for ip, dev in devices.items():
-        if not dev["parent_ip"] and dev["mac"] in mac_to_net_ip:
-            bridge_ip = mac_to_net_ip[dev["mac"]]
-            if bridge_ip != ip:
-                dev["parent_ip"] = bridge_ip
-
-    # 2. Auto-link Proxmox VMs / LXCs under the Proxmox Host
-    proxmox_ip = pve_data.get("host_ip") or next(
-        (
-            ip
-            for ip, dev in devices.items()
-            if dev["category"] == "server" and "proxmox" in f"{dev['name']} {dev['role']}".lower()
-        ),
-        "",
-    )
-    if proxmox_ip and proxmox_ip in devices:
-        for ip, dev in devices.items():
-            if ip == proxmox_ip or dev["parent_ip"]:
-                continue
-            if dev["category"] == "vm" or (dev["mac"] or "").startswith("bc:24:11"):
-                dev["parent_ip"] = proxmox_ip
+    apply_auto_parenting(devices, gateway_ip=gateway_ip, proxmox_host_ip=pve_data.get("host_ip", ""))
 
     return {
         "last_scan": now_iso,
@@ -996,8 +1349,13 @@ async def async_scan_network(
         "devices": devices,
         "dhcp_pool": dhcp_pool,
         "reservations": reservations,
-        "huawei_ok": hw_data.get("ok", False),
-        "nvr_ok": nvr_data.get("ok", False),
-        "proxmox_ok": pve_data.get("ok", False),
+        "huawei_ok": hw_ok,
+        "nvr_ok": nvr_ok,
+        "proxmox_ok": pve_ok,
         "nvr_channels": nvr_data.get("channels", {}),
+        "_cache": {
+            "hw": hw_data if hw_data.get("ok") else fallback_hw,
+            "nvr": nvr_data if nvr_data.get("ok") else fallback_nvr,
+            "pve": pve_data if pve_data.get("ok") else fallback_pve,
+        },
     }

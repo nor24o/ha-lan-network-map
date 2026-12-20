@@ -1,6 +1,7 @@
 """WebSocket API for the LAN Network Map frontend panel."""
 from __future__ import annotations
 
+import ipaddress
 from typing import Any
 import voluptuous as vol
 
@@ -81,6 +82,7 @@ async def ws_scan_now(
     {
         vol.Required("type"): f"{DOMAIN}/save_device",
         vol.Required("device"): dict,
+        vol.Optional("old_ip"): str,
     }
 )
 @websocket_api.async_response
@@ -95,9 +97,12 @@ async def ws_save_device(
         return
 
     try:
-        saved = await coord.store.async_upsert_device(msg["device"])
-        await coord.async_request_refresh()
-        connection.send_result(msg["id"], {"device": saved, "state": coord.data})
+        old_ip = str(msg.get("old_ip") or "").strip()
+        saved = await coord.store.async_upsert_device(msg["device"], old_ip=old_ip or None)
+        if old_ip and old_ip != saved["ip"]:
+            await coord.async_apply_device_change(old_ip, deleted=True)
+        state = await coord.async_apply_device_change(saved["ip"], deleted=False)
+        connection.send_result(msg["id"], {"device": saved, "state": state})
     except ValueError as err:
         connection.send_error(msg["id"], "invalid_device", str(err))
 
@@ -120,8 +125,8 @@ async def ws_delete_device(
         return
 
     removed = await coord.store.async_delete_device(msg["ip"])
-    await coord.async_request_refresh()
-    connection.send_result(msg["id"], {"removed": removed, "state": coord.data})
+    state = await coord.async_apply_device_change(msg["ip"], deleted=True)
+    connection.send_result(msg["id"], {"removed": removed, "state": state})
 
 
 @websocket_api.websocket_command(
@@ -143,9 +148,9 @@ async def ws_save_zones(
 
     zones = await coord.store.async_set_zones(msg["zones"])
     if coord.data is not None:
-        coord.data["zones"] = zones
-        coord.async_set_updated_data(coord.data)
-    connection.send_result(msg["id"], {"zones": zones})
+        next_data = {**coord.data, "zones": zones}
+        coord.async_set_updated_data(next_data)
+    connection.send_result(msg["id"], {"zones": zones, "state": coord.data})
 
 
 @websocket_api.websocket_command(
@@ -167,8 +172,15 @@ async def ws_save_groups(
 
     groups = await coord.store.async_set_groups(msg["groups"])
     if coord.data is not None:
-        coord.data["groups"] = groups
-        coord.async_set_updated_data(coord.data)
+        valid_ids = {g["id"] for g in groups}
+        devices = {}
+        for ip, dev in coord.data.get("devices", {}).items():
+            if dev.get("group_id") and dev["group_id"] not in valid_ids:
+                devices[ip] = {**dev, "group_id": ""}
+            else:
+                devices[ip] = dev
+        next_data = {**coord.data, "groups": groups, "devices": devices}
+        coord.async_set_updated_data(next_data)
     connection.send_result(msg["id"], {"groups": groups, "state": coord.data})
 
 
@@ -185,7 +197,13 @@ async def ws_ping_test(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    result = await async_ping_burst(msg["ip"], count=int(msg.get("count", 5)))
+    ip = str(msg["ip"]).strip()
+    try:
+        ipaddress.IPv4Address(ip)
+    except ValueError:
+        connection.send_error(msg["id"], "invalid_ip", f"Invalid IPv4 address: {ip}")
+        return
+    result = await async_ping_burst(ip, count=int(msg.get("count", 5)))
     connection.send_result(msg["id"], result)
 
 
@@ -195,13 +213,15 @@ async def ws_ping_test(
         vol.Required("mac"): str,
     }
 )
-@callback
-def ws_wake_on_lan(
+@websocket_api.async_response
+async def ws_wake_on_lan(
     hass: HomeAssistant,
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    ok = send_wake_on_lan(msg["mac"])
+    coord = _get_coordinator(hass)
+    subnet = coord.subnet if coord else ""
+    ok = await hass.async_add_executor_job(send_wake_on_lan, msg["mac"], subnet)
     if not ok:
         connection.send_error(msg["id"], "invalid_mac", "Valid 12-hex MAC address required")
         return
@@ -227,7 +247,7 @@ async def ws_import_topology(
         return
 
     await coord.store.async_import_topology(msg["payload"], replace=bool(msg.get("replace", False)))
-    await coord.async_request_refresh()
+    await coord.async_refresh()
     connection.send_result(msg["id"], {"state": coord.data})
 
 
