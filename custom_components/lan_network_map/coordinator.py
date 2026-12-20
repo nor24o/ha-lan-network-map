@@ -6,6 +6,7 @@ from datetime import timedelta
 import logging
 from typing import Any
 
+from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -17,6 +18,7 @@ from .const import (
     CONF_HUAWEI_HOST,
     CONF_HUAWEI_PASS,
     CONF_HUAWEI_USER,
+    CONF_NOTIFY_NEW_DEVICES,
     CONF_NVR_HOST,
     CONF_NVR_PASS,
     CONF_NVR_USER,
@@ -27,9 +29,11 @@ from .const import (
     CONF_SUBNET,
     DEFAULT_AUTO_DISCOVER,
     DEFAULT_GATEWAY,
+    DEFAULT_NOTIFY_NEW_DEVICES,
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_SUBNET,
     DOMAIN,
+    PANEL_URL_PATH,
 )
 from .scanner import (
     _clean_hostname,
@@ -41,10 +45,11 @@ from .scanner import (
 from .storage import TopologyStore
 
 _LOGGER = logging.getLogger(__name__)
+_NEW_DEV_NOTIF_ID = f"{DOMAIN}_new_devices"
 
 
 class LanNetworkMapCoordinator(DataUpdateCoordinator[dict[str, Any]]):
-    """Coordinate lightweight LAN scans, latency history, enricher cache, and HA events."""
+    """Coordinate lightweight LAN scans, latency history, enricher cache, new-device alerts, and HA events."""
 
     def __init__(
         self,
@@ -89,6 +94,10 @@ class LanNetworkMapCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return str(self._cfg(CONF_GATEWAY, DEFAULT_GATEWAY))
 
     @property
+    def notify_new_devices(self) -> bool:
+        return bool(self._cfg(CONF_NOTIFY_NEW_DEVICES, DEFAULT_NOTIFY_NEW_DEVICES))
+
+    @property
     def nvr_config(self) -> tuple[str, str, str]:
         return (
             str(self._cfg(CONF_NVR_HOST, "")).strip(),
@@ -96,10 +105,68 @@ class LanNetworkMapCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             str(self._cfg(CONF_NVR_PASS, "")).strip(),
         )
 
+    def _sync_new_device_notification(
+        self,
+        new_devices: list[dict[str, Any]],
+        has_fresh_join: bool = False,
+    ) -> None:
+        """Create/update or dismiss the Home Assistant persistent notification for new devices."""
+        try:
+            if not new_devices:
+                persistent_notification.async_dismiss(self.hass, _NEW_DEV_NOTIF_ID)
+                return
+            if not has_fresh_join or not self.notify_new_devices:
+                return
+            count = len(new_devices)
+            lines = [
+                f"- **{d.get('name') or d.get('ip')}** (`{d.get('ip')}`"
+                + (f" · `{d.get('mac')}`" if d.get("mac") else "")
+                + f" · {d.get('category', 'client')})"
+                for d in new_devices[:10]
+            ]
+            if count > 10:
+                lines.append(f"- *…and {count - 10} more*")
+            lines.append(f"\n[Open Network Map](/{PANEL_URL_PATH}) to review or mark as known.")
+            title = (
+                "New Device Joined Your Network"
+                if count == 1
+                else f"{count} New Devices Joined Your Network"
+            )
+            persistent_notification.async_create(
+                self.hass,
+                "\n".join(lines),
+                title=title,
+                notification_id=_NEW_DEV_NOTIF_ID,
+            )
+        except Exception as err:
+            _LOGGER.debug("Persistent notification sync failed: %s", err)
+
     async def async_force_scan(self) -> None:
         """Trigger an immediate scan that also refreshes cached port/HTTP fingerprints."""
         self._force_fp_next = True
         await self.async_refresh()
+
+    async def async_acknowledge_new(
+        self,
+        key: str = "",
+        ip: str = "",
+        ack_all: bool = False,
+    ) -> dict[str, Any]:
+        """Acknowledge one or all new devices and update coordinator state immediately."""
+        await self.store.async_acknowledge_new(key=key, ip=ip, ack_all=ack_all)
+        if not self.data:
+            return {}
+        devices = {k: dict(v) for k, v in self.data.get("devices", {}).items()}
+        new_devices, recent_joins = self.store.annotate_devices_and_summaries(devices)
+        self._sync_new_device_notification(new_devices, has_fresh_join=False)
+        next_data = {
+            **self.data,
+            "devices": devices,
+            "new_devices": new_devices,
+            "recent_joins": recent_joins,
+        }
+        self.async_set_updated_data(next_data)
+        return next_data
 
     async def async_apply_device_change(self, ip: str, deleted: bool = False) -> dict[str, Any]:
         """Immediately reflect a saved or deleted device in coordinator.data without a slow full scan."""
@@ -107,14 +174,13 @@ class LanNetworkMapCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self.async_refresh()
             return self.data or {}
 
-        devices: dict[str, dict[str, Any]] = dict(self.data.get("devices", {}))
+        devices: dict[str, dict[str, Any]] = {k: dict(v) for k, v in self.data.get("devices", {}).items()}
         stored = self.store.devices.get(ip)
 
         if deleted:
             existing = devices.get(ip)
             if existing:
                 if existing.get("online"):
-                    # Keep live device on map as unmanaged; clear custom managed flag
                     updated = dict(existing)
                     updated["managed"] = False
                     updated["pinned"] = False
@@ -160,12 +226,16 @@ class LanNetworkMapCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         pve_host = (self._pve_cache or {}).get("host_ip", "")
         apply_auto_parenting(devices, gateway_ip=self.gateway, proxmox_host_ip=pve_host)
+        new_devices, recent_joins = self.store.annotate_devices_and_summaries(devices)
+        self._sync_new_device_notification(new_devices, has_fresh_join=False)
 
         next_data = {
             **self.data,
             "devices": devices,
             "zones": self.store.zones,
             "groups": self.store.groups,
+            "new_devices": new_devices,
+            "recent_joins": recent_joins,
         }
         self.async_set_updated_data(next_data)
         return next_data
@@ -207,7 +277,7 @@ class LanNetworkMapCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if cache_blob.get("pve"):
             self._pve_cache = cache_blob["pve"]
 
-        # Update ring buffer, stabilize discovered names across hiccups, and fire HA events
+        # Update ring buffer, stabilize discovered names across hiccups, and fire offline/online transitions
         for ip, dev in result["devices"].items():
             prev_meta = self._known_meta.get(ip, {})
             if not dev.get("hostname") and prev_meta.get("hostname"):
@@ -217,7 +287,6 @@ class LanNetworkMapCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if dev.get("name") == ip and prev_meta.get("name") and prev_meta["name"] != ip:
                 dev["name"] = prev_meta["name"]
 
-            # Save non-empty discovered metadata for stability on subsequent scans
             if dev.get("name") and dev["name"] != ip:
                 prev_meta["name"] = dev["name"]
                 if not dev.get("managed"):
@@ -245,12 +314,7 @@ class LanNetworkMapCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             if self._baseline_done:
                 prev = self._prev_online.get(ip)
-                if prev is None and online:
-                    self.hass.bus.async_fire(
-                        f"{DOMAIN}_new_device",
-                        {"ip": ip, "name": dev["name"], "mac": dev.get("mac", ""), "category": dev["category"]},
-                    )
-                elif prev is True and not online and (dev.get("pinned") or dev["category"] in ("network", "bridge", "server", "nas", "nvr", "camera")):
+                if prev is True and not online and (dev.get("pinned") or dev["category"] in ("network", "bridge", "server", "nas", "nvr", "camera")):
                     self.hass.bus.async_fire(
                         f"{DOMAIN}_device_offline",
                         {"ip": ip, "name": dev["name"], "mac": dev.get("mac", ""), "category": dev["category"]},
@@ -262,8 +326,33 @@ class LanNetworkMapCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     )
             self._prev_online[ip] = online
 
+        # Persistent new-device detection across HA restarts
+        newly_discovered = await self.store.async_record_scan_devices(
+            result["devices"], result["last_scan"]
+        )
+        new_devices, recent_joins = self.store.annotate_devices_and_summaries(result["devices"])
+
+        for nd in newly_discovered:
+            self.hass.bus.async_fire(
+                f"{DOMAIN}_new_device",
+                {
+                    "ip": nd["ip"],
+                    "name": nd["name"],
+                    "mac": nd.get("mac", ""),
+                    "category": nd.get("category", "client"),
+                    "first_seen": nd.get("first_seen"),
+                },
+            )
+
+        if newly_discovered:
+            self._sync_new_device_notification(new_devices, has_fresh_join=True)
+        elif not new_devices:
+            self._sync_new_device_notification([], has_fresh_join=False)
+
         self._baseline_done = True
         result["gateway"] = self.gateway
         result["zones"] = self.store.zones
         result["groups"] = self.store.groups
+        result["new_devices"] = new_devices
+        result["recent_joins"] = recent_joins
         return result

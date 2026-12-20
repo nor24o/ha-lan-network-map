@@ -27,6 +27,7 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_delete_device)
     websocket_api.async_register_command(hass, ws_save_zones)
     websocket_api.async_register_command(hass, ws_save_groups)
+    websocket_api.async_register_command(hass, ws_acknowledge_new)
     websocket_api.async_register_command(hass, ws_ping_test)
     websocket_api.async_register_command(hass, ws_wake_on_lan)
     websocket_api.async_register_command(hass, ws_import_topology)
@@ -58,6 +59,8 @@ def ws_get_state(
         "nvr_ok": False,
         "proxmox_ok": False,
         "nvr_channels": {},
+        "new_devices": [],
+        "recent_joins": [],
     }
     connection.send_result(msg["id"], data)
 
@@ -182,6 +185,33 @@ async def ws_save_groups(
         next_data = {**coord.data, "groups": groups, "devices": devices}
         coord.async_set_updated_data(next_data)
     connection.send_result(msg["id"], {"groups": groups, "state": coord.data})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/acknowledge_new",
+        vol.Optional("key", default=""): str,
+        vol.Optional("ip", default=""): str,
+        vol.Optional("all", default=False): bool,
+    }
+)
+@websocket_api.async_response
+async def ws_acknowledge_new(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    coord = _get_coordinator(hass)
+    if coord is None:
+        connection.send_error(msg["id"], "not_ready", "LAN Network Map is not initialized")
+        return
+
+    state = await coord.async_acknowledge_new(
+        key=str(msg.get("key") or "").strip(),
+        ip=str(msg.get("ip") or "").strip(),
+        ack_all=bool(msg.get("all", False)),
+    )
+    connection.send_result(msg["id"], {"state": state})
 
 
 @websocket_api.websocket_command(

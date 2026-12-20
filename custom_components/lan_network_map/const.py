@@ -2,7 +2,7 @@
 
 DOMAIN = "lan_network_map"
 NAME = "LAN Network Map"
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 
 PANEL_URL_PATH = "lan-network-map"
 PANEL_TITLE = "Network Map"
@@ -16,6 +16,7 @@ CONF_SUBNET = "subnet"
 CONF_GATEWAY = "gateway"
 CONF_SCAN_INTERVAL = "scan_interval"
 CONF_AUTO_DISCOVER = "auto_discover"
+CONF_NOTIFY_NEW_DEVICES = "notify_new_devices"
 
 CONF_HUAWEI_HOST = "huawei_host"
 CONF_HUAWEI_USER = "huawei_user"
@@ -33,6 +34,7 @@ DEFAULT_SUBNET = "192.168.100.0/24"
 DEFAULT_GATEWAY = "192.168.100.1"
 DEFAULT_SCAN_INTERVAL = 60
 DEFAULT_AUTO_DISCOVER = True
+DEFAULT_NOTIFY_NEW_DEVICES = True
 
 CATEGORIES = (
     "network",

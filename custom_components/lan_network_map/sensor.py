@@ -27,6 +27,7 @@ async def async_setup_entry(
             LanSummarySensor(coordinator, entry.entry_id, "offline_devices", "LAN Offline Devices", "mdi:lan-disconnect"),
             LanSummarySensor(coordinator, entry.entry_id, "cameras_online", "LAN Cameras Online", "mdi:cctv"),
             LanSummarySensor(coordinator, entry.entry_id, "network_gear_online", "LAN Network Gear Online", "mdi:router-wireless"),
+            LanSummarySensor(coordinator, entry.entry_id, "new_devices", "LAN New Devices", "mdi:new-box"),
         ]
     )
 
@@ -68,13 +69,15 @@ class LanSummarySensor(CoordinatorEntity[LanNetworkMapCoordinator], SensorEntity
             return sum(1 for d in devices if d.get("category") == "camera" and d.get("online"))
         if self._metric == "network_gear_online":
             return sum(1 for d in devices if d.get("category") in ("network", "bridge") and d.get("online"))
+        if self._metric == "new_devices":
+            return len((self.coordinator.data or {}).get("new_devices", []))
         return 0
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         data = self.coordinator.data or {}
         devices = data.get("devices", {})
-        return {
+        attrs: dict[str, Any] = {
             "subnet": data.get("subnet"),
             "gateway": data.get("gateway"),
             "total_devices": len(devices),
@@ -85,3 +88,15 @@ class LanSummarySensor(CoordinatorEntity[LanNetworkMapCoordinator], SensorEntity
             "proxmox_connected": data.get("proxmox_ok", False),
             "last_scan": data.get("last_scan"),
         }
+        if self._metric == "new_devices":
+            attrs["new_devices"] = [
+                {
+                    "ip": d.get("ip"),
+                    "name": d.get("name"),
+                    "mac": d.get("mac"),
+                    "category": d.get("category"),
+                    "first_seen": d.get("first_seen"),
+                }
+                for d in data.get("new_devices", [])
+            ]
+        return attrs

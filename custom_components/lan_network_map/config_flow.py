@@ -16,6 +16,7 @@ from .const import (
     CONF_HUAWEI_HOST,
     CONF_HUAWEI_PASS,
     CONF_HUAWEI_USER,
+    CONF_NOTIFY_NEW_DEVICES,
     CONF_NVR_HOST,
     CONF_NVR_PASS,
     CONF_NVR_USER,
@@ -26,6 +27,7 @@ from .const import (
     CONF_SUBNET,
     DEFAULT_AUTO_DISCOVER,
     DEFAULT_GATEWAY,
+    DEFAULT_NOTIFY_NEW_DEVICES,
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_SUBNET,
     DOMAIN,
@@ -65,6 +67,10 @@ def _build_schema(defaults: dict[str, Any]) -> vol.Schema:
             vol.Required(
                 CONF_AUTO_DISCOVER,
                 default=defaults.get(CONF_AUTO_DISCOVER, DEFAULT_AUTO_DISCOVER),
+            ): bool,
+            vol.Required(
+                CONF_NOTIFY_NEW_DEVICES,
+                default=defaults.get(CONF_NOTIFY_NEW_DEVICES, DEFAULT_NOTIFY_NEW_DEVICES),
             ): bool,
             _opt_field(CONF_HUAWEI_HOST, defaults): str,
             _opt_field(CONF_HUAWEI_USER, defaults): str,

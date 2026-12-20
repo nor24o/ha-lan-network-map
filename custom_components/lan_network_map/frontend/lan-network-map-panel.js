@@ -1,6 +1,6 @@
-/* LAN Network Map v1.7.0 — Home Assistant Sidebar Panel
+/* LAN Network Map v1.8.0 — Home Assistant Sidebar Panel
  * Compact multi-column expandable Topology Map, touch pan & pinch-zoom,
- * mobile-first responsive UI, full device naming, IP Zone editor, on-demand Ping/WoL/Snapshots.
+ * mobile-first responsive UI, New Device alerts & history, full device naming, IP Zone editor.
  */
 
 const CATEGORY_META = {
@@ -78,6 +78,7 @@ class LanNetworkMapPanel extends HTMLElement {
     this._showImport = false;
     this._showGroups = false;
     this._showZones = false;
+    this._showNewModal = false;
     this._zonesDraft = null;
     this._openBuckets = { iot: true, clients: true };
     this._pollTimer = null;
@@ -118,6 +119,7 @@ class LanNetworkMapPanel extends HTMLElement {
         else if (this._editDevice) { this._editDevice = null; this._confirmDelete = false; this._render(); }
         else if (this._showGroups) { this._showGroups = false; this._render(); }
         else if (this._showZones) { this._showZones = false; this._zonesDraft = null; this._render(); }
+        else if (this._showNewModal) { this._showNewModal = false; this._render(); }
         else if (this._showImport) { this._showImport = false; this._render(); }
         else if (this._selectedNode) { this._selectedNode = null; this._pingResult = null; this._wolMsg = ""; this._render(); }
       }
@@ -204,7 +206,7 @@ class LanNetworkMapPanel extends HTMLElement {
   _startPolling() {
     if (this._pollTimer) clearInterval(this._pollTimer);
     this._pollTimer = setInterval(() => {
-      const busy = this._editDevice || this._showImport || this._showGroups || this._showZones || this._lightboxUrl || this._pointers.size > 0;
+      const busy = this._editDevice || this._showImport || this._showGroups || this._showZones || this._showNewModal || this._lightboxUrl || this._pointers.size > 0;
       const activeEl = this.shadowRoot?.activeElement;
       const typing = activeEl && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA" || activeEl.tagName === "SELECT");
       if (this._hass && !busy && !typing) {
@@ -344,6 +346,40 @@ class LanNetworkMapPanel extends HTMLElement {
     return n || dev.ip || "";
   }
 
+  _newDevices() {
+    return this._state?.new_devices || [];
+  }
+
+  _recentJoins() {
+    return this._state?.recent_joins || [];
+  }
+
+  _timeAgo(iso) {
+    if (!iso) return "";
+    const ts = Date.parse(iso);
+    if (Number.isNaN(ts)) return "";
+    const diffSec = Math.max(0, Math.round((Date.now() - ts) / 1000));
+    if (diffSec < 60) return "just now";
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+    if (diffSec < 172800) return "yesterday";
+    return new Date(ts).toLocaleDateString([], { month: "short", day: "numeric" });
+  }
+
+  async _acknowledgeNew({ key = "", ip = "", all = false } = {}) {
+    try {
+      const res = await this._ws("acknowledge_new", { key, ip, all });
+      if (res?.state) this._state = res.state;
+      if (this._selectedNode && this._state?.devices?.[this._selectedNode.ip]) {
+        this._selectedNode = this._state.devices[this._selectedNode.ip];
+      }
+      this._showToast(all ? "All new devices marked as known" : "Device marked as known");
+      this._render({ preserveScroll: true });
+    } catch (e) {
+      this._showToast("Failed to acknowledge: " + (e?.message || e), "err");
+    }
+  }
+
   _filteredDevices() {
     const q = this._search.trim().toLowerCase();
     return this._allDevices().filter((d) => {
@@ -351,6 +387,7 @@ class LanNetworkMapPanel extends HTMLElement {
       if (this._groupFilter !== "all" && (d.group_id || "") !== this._groupFilter) return false;
       if (this._statusFilter === "online" && !d.online) return false;
       if (this._statusFilter === "offline" && d.online) return false;
+      if (this._statusFilter === "new" && !d.is_new) return false;
       if (q) {
         const grp = this._groupById(d.group_id)?.name || "";
         const hay = `${d.ip} ${this._displayName(d)} ${d.hostname} ${d.mac} ${d.role} ${d.notes} ${d.category} ${grp}`.toLowerCase();
@@ -1129,7 +1166,8 @@ class LanNetworkMapPanel extends HTMLElement {
         const accent = n.clusterColor || meta.color;
         const selected = !n.isCluster && this._selectedNode && this._selectedNode.ip === d.ip;
         const isHi = !hi || hi.activeIds.has(n.id);
-        const borderCol = selected ? accent : d.online ? nodeStroke : "#fca5a5";
+        const isNewDev = !n.isCluster && !!d.is_new;
+        const borderCol = selected ? accent : isNewDev ? "#f59e0b" : d.online ? nodeStroke : "#fca5a5";
         const lat = d.latency_ms != null ? `${d.latency_ms}ms` : d.online ? "UP" : "OFF";
         const latColor = d.online ? "#059669" : "#dc2626";
         const latBg = d.online ? "rgba(16,185,129,0.14)" : "rgba(239,68,68,0.14)";
@@ -1171,11 +1209,14 @@ class LanNetworkMapPanel extends HTMLElement {
         return `
           <g class="svg-node ${n.isCluster ? "is-cluster" : ""}" transform="translate(${n.x},${n.y})" ${dataAttr} opacity="${isHi ? "1" : "0.44"}">
             <title>${esc(titleTip)}</title>
-            <rect class="node-bg" x="0" y="0" width="${n.w}" height="${n.h}" rx="12" ry="12" fill="${nodeFill}" stroke="${borderCol}" stroke-width="${selected ? 2.5 : 1.3}" ${n.isCluster ? 'stroke-dasharray="5 3"' : ""} />
-            <rect x="0" y="0" width="5" height="${n.h}" rx="3" fill="${accent}" />
+            <rect class="node-bg" x="0" y="0" width="${n.w}" height="${n.h}" rx="12" ry="12" fill="${nodeFill}" stroke="${borderCol}" stroke-width="${selected ? 2.5 : isNewDev ? 2.1 : 1.3}" ${n.isCluster ? 'stroke-dasharray="5 3"' : ""} />
+            <rect x="0" y="0" width="5" height="${n.h}" rx="3" fill="${isNewDev ? "#f59e0b" : accent}" />
             <rect x="13" y="16" width="34" height="34" rx="9" fill="${meta.soft}" />
             <text x="30" y="38.5" text-anchor="middle" font-size="17">${meta.icon}</text>
-            <circle cx="${n.w - 13}" cy="14" r="4.5" fill="${d.online ? "#10b981" : "#ef4444"}" />
+            ${isNewDev
+              ? `<rect x="${n.w - 42}" y="7" width="34" height="14" rx="7" fill="#f59e0b" /><text x="${n.w - 25}" y="17" text-anchor="middle" font-size="8.5" font-weight="800" fill="#ffffff">NEW</text>`
+              : `<circle cx="${n.w - 13}" cy="14" r="4.5" fill="${d.online ? "#10b981" : "#ef4444"}" />`
+            }
             <g clip-path="url(#nc-title)">
               <text x="54" y="25" font-size="12.5" font-weight="700" fill="${textMain}">${esc(trunc(dispName, 23))}</text>
             </g>
@@ -1212,6 +1253,7 @@ class LanNetworkMapPanel extends HTMLElement {
             <div class="insp-title">
               <span class="status-dot ${s.online ? "online" : "offline"}"></span>
               <strong>${esc(dispName)}</strong>
+              ${s.is_new ? `<span class="new-pill">NEW</span>` : ""}
               <span class="cat-pill" style="background:${meta.soft};color:${meta.color}">${esc(meta.label)}</span>
             </div>
             <button class="btn-icon" id="closeInspector" aria-label="Close">✕</button>
@@ -1224,6 +1266,7 @@ class LanNetworkMapPanel extends HTMLElement {
             ${s.role ? `<div><span>Role</span><span class="insp-val">${esc(s.role)}</span></div>` : ""}
             ${s.mac ? `<div><span>MAC</span><span class="mono">${esc(s.mac)}</span></div>` : ""}
             ${s.parent_ip ? `<div><span>Parent</span><span class="ip-chip">${esc(s.parent_ip)}</span></div>` : ""}
+            ${s.first_seen ? `<div><span>First Seen</span><span class="insp-val">${esc(this._timeAgo(s.first_seen))}</span></div>` : ""}
             ${s.notes ? `<div><span>Notes</span><span class="insp-val">${esc(s.notes)}</span></div>` : ""}
           </div>
           ${s.open_ports?.length ? `<div class="port-row">${s.open_ports.map((p) => `<span class="port-chip">:${p}</span>`).join("")}</div>` : ""}
@@ -1232,6 +1275,7 @@ class LanNetworkMapPanel extends HTMLElement {
           ${this._wolMsg ? `<div class="ping-box">${esc(this._wolMsg)}</div>` : ""}
           ${snapUrl ? `<img class="insp-snap" src="${snapUrl}" alt="Snapshot" data-lightbox="${snapUrl}" title="Click to enlarge" />` : ""}
           <div class="insp-actions">
+            ${s.is_new ? `<button class="btn-amber-sm" data-ack-ip="${esc(s.ip)}" data-ack-key="${esc(s.known_key || "")}">✓ Mark Known</button>` : ""}
             ${url ? `<a class="btn-primary-sm" href="${esc(url)}" target="_blank" rel="noopener">Open ↗</a>` : ""}
             <button class="btn-sm" id="inspPingBtn" data-ping-ip="${esc(s.ip)}" ${this._pingBusy ? "disabled" : ""}>${this._pingBusy ? "Pinging..." : "📶 5x Ping"}</button>
             ${canSnap ? `<button class="btn-sm" data-snap-ch="${esc(s.channel)}" ${this._snapBusy[s.channel] ? "disabled" : ""}>${this._snapBusy[s.channel] ? "Loading..." : "📷 Preview"}</button>` : ""}
@@ -1384,6 +1428,7 @@ class LanNetworkMapPanel extends HTMLElement {
             <div class="tree-meta">
               <div class="tree-title-row">
                 <span class="dev-name">${esc(dispName)}</span>
+                ${dev.is_new ? `<span class="new-pill">NEW</span>` : ""}
                 <span class="ip-chip">${esc(dev.ip)}</span>
                 <span class="cat-pill" style="background:${meta.soft};color:${meta.color}">${esc(meta.label)}</span>
                 ${grp ? `<span class="grp-pill" style="--gc:${esc(grp.color)}">${esc(grp.name)}</span>` : ""}
@@ -1457,7 +1502,7 @@ class LanNetworkMapPanel extends HTMLElement {
           <div class="bucket-grid">
             ${items.map((d) => `
               <div class="mini-card ${d.online ? "is-online" : "is-offline"}" data-edit-ip="${esc(d.ip)}">
-                <div class="mini-top"><span class="status-dot ${d.online ? "online" : "offline"}"></span><span class="mini-name">${esc(this._displayName(d))}</span><span class="ip-chip">${esc(d.ip)}</span></div>
+                <div class="mini-top"><span class="status-dot ${d.online ? "online" : "offline"}"></span><span class="mini-name">${esc(this._displayName(d))}</span>${d.is_new ? `<span class="new-pill">NEW</span>` : ""}<span class="ip-chip">${esc(d.ip)}</span></div>
                 <div class="mini-sub">${esc(d.role || d.hostname || d.mac || "LAN device")}</div>
               </div>`).join("")}
           </div>
@@ -1493,7 +1538,7 @@ class LanNetworkMapPanel extends HTMLElement {
           <td><span class="status-badge ${d.online ? "online" : "offline"}"><span class="status-dot ${d.online ? "online" : "offline"}"></span>${d.online ? "Online" : "Offline"}</span></td>
           <td><span class="ip-chip">${esc(d.ip)}</span></td>
           <td>
-            <div class="td-name">${esc(dispName)} ${grp ? `<span class="grp-pill" style="--gc:${esc(grp.color)}">${esc(grp.name)}</span>` : ""}</div>
+            <div class="td-name">${esc(dispName)} ${d.is_new ? `<span class="new-pill">NEW</span>` : ""} ${grp ? `<span class="grp-pill" style="--gc:${esc(grp.color)}">${esc(grp.name)}</span>` : ""}</div>
             ${d.hostname && d.hostname !== dispName ? `<div class="td-sub">${esc(d.hostname)}</div>` : ""}
           </td>
           <td><span class="cat-pill" style="background:${meta.soft};color:${meta.color}">${meta.icon} ${esc(meta.label)}</span></td>
@@ -1502,6 +1547,7 @@ class LanNetworkMapPanel extends HTMLElement {
           <td class="mono">${esc(d.mac || "—")}</td>
           <td>${d.latency_ms != null ? `${d.latency_ms} ms` : "—"}</td>
           <td class="td-actions">
+            ${d.is_new ? `<button class="btn-amber-sm" data-ack-ip="${esc(d.ip)}" data-ack-key="${esc(d.known_key || "")}" title="Mark as known">✓</button>` : ""}
             <button class="btn-icon" data-locate-ip="${esc(d.ip)}" title="Locate on Topology Map">📍</button>
             ${url ? `<a class="btn-link" href="${esc(url)}" target="_blank" rel="noopener">Open ↗</a>` : ""}
             <button class="btn-sm" data-edit-ip="${esc(d.ip)}">Edit</button>
@@ -1520,6 +1566,7 @@ class LanNetworkMapPanel extends HTMLElement {
             <div class="m-dev-title">
               <span class="status-dot ${d.online ? "online" : "offline"}"></span>
               <strong>${esc(dispName)}</strong>
+              ${d.is_new ? `<span class="new-pill">NEW</span>` : ""}
             </div>
             <span class="lat-pill ${d.online ? "ok" : "down"}">${d.latency_ms != null ? `${d.latency_ms} ms` : d.online ? "Online" : "Offline"}</span>
           </div>
@@ -1536,6 +1583,7 @@ class LanNetworkMapPanel extends HTMLElement {
             ${d.mac ? `<span class="mono">${esc(d.mac)}</span>` : ""}
           </div>
           <div class="m-dev-actions">
+            ${d.is_new ? `<button class="btn-amber-sm" data-ack-ip="${esc(d.ip)}" data-ack-key="${esc(d.known_key || "")}">✓ Known</button>` : ""}
             <button class="btn-sm" data-locate-ip="${esc(d.ip)}">📍 Map</button>
             ${url ? `<a class="btn-link" href="${esc(url)}" target="_blank" rel="noopener">Open ↗</a>` : ""}
             <button class="btn-sm" data-edit-ip="${esc(d.ip)}">✎ Edit</button>
@@ -1571,6 +1619,12 @@ class LanNetworkMapPanel extends HTMLElement {
           this._locateOnMap(el.getAttribute("data-locate-ip"));
         })
       );
+      box.querySelectorAll("[data-ack-ip]").forEach((el) =>
+        el.addEventListener("click", (e) => {
+          e.stopPropagation();
+          this._acknowledgeNew({ ip: el.getAttribute("data-ack-ip") || "", key: el.getAttribute("data-ack-key") || "" });
+        })
+      );
     });
   }
 
@@ -1587,7 +1641,11 @@ class LanNetworkMapPanel extends HTMLElement {
             ${groups.map((g) => `<option value="${esc(g.id)}" ${this._groupFilter === g.id ? "selected" : ""}>🏷️ ${esc(g.name)}</option>`).join("")}
           </select>` : ""}
         <div class="pill-group">
-          ${["all", "online", "offline"].map((s) => `<button class="filter-pill ${this._statusFilter === s ? "active" : ""}" data-status="${s}">${s[0].toUpperCase() + s.slice(1)}</button>`).join("")}
+          ${["all", "online", "offline", "new"].map((s) => {
+            const newCnt = this._newDevices().length;
+            const label = s === "new" ? `🆕 New${newCnt ? ` (${newCnt})` : ""}` : s[0].toUpperCase() + s.slice(1);
+            return `<button class="filter-pill ${this._statusFilter === s ? "active" : ""} ${s === "new" && newCnt ? "pill-new-hi" : ""}" data-status="${s}">${label}</button>`;
+          }).join("")}
         </div>
         <span class="match-count" id="devMatchCount">${count} shown</span>
       </div>
@@ -1626,10 +1684,10 @@ class LanNetworkMapPanel extends HTMLElement {
       const dispName = dev ? this._displayName(dev) : "";
       const title = dev ? `${ip} — ${dispName} (${dev.online ? "Online" : "Offline"})` : `${ip} — Free (${zone?.name || "Unassigned"}) · Click to assign`;
       cells.push(`
-        <button class="ip-cell ${dev ? (dev.online ? "used-online" : "used-offline") : "free"}" style="--z:${zColor}" title="${esc(title)}" data-cell-ip="${esc(ip)}">
+        <button class="ip-cell ${dev ? (dev.online ? "used-online" : "used-offline") : "free"} ${dev?.is_new ? "is-new-cell" : ""}" style="--z:${zColor}" title="${esc(title)}" data-cell-ip="${esc(ip)}">
           <span class="cell-head">
             <span class="cell-num">.${i}</span>
-            ${dev ? `<span class="cell-dot ${dev.online ? "online" : "offline"}"></span>` : ""}
+            ${dev?.is_new ? `<span class="cell-new">NEW</span>` : dev ? `<span class="cell-dot ${dev.online ? "online" : "offline"}"></span>` : ""}
           </span>
           ${dev ? `<span class="cell-label">${esc(dispName)}</span>` : `<span class="cell-free">free</span>`}
         </button>`);
@@ -1869,6 +1927,111 @@ class LanNetworkMapPanel extends HTMLElement {
       </div>`;
   }
 
+  _renderNewAlertBanner() {
+    const list = this._newDevices();
+    if (!list.length) return "";
+    const shown = list.slice(0, 4);
+    const extra = list.length - shown.length;
+    return `
+      <section class="new-banner">
+        <div class="new-banner-head">
+          <div class="new-banner-title">
+            <span class="pulse-dot"></span>
+            <strong>${list.length === 1 ? "1 New Device Joined Your Network" : `${list.length} New Devices Joined Your Network`}</strong>
+          </div>
+          <div class="new-banner-head-actions">
+            ${extra > 0 ? `<button class="btn-sm" id="bannerViewAllBtn">View All (${list.length})</button>` : ""}
+            <button class="btn-amber-sm" id="bannerAckAllBtn">✓ Mark All Known</button>
+          </div>
+        </div>
+        <div class="new-banner-list">
+          ${shown.map((d) => {
+            const meta = CATEGORY_META[d.category] || CATEGORY_META.client;
+            const ago = this._timeAgo(d.first_seen);
+            return `
+              <div class="new-item-row">
+                <div class="new-item-info">
+                  <span class="new-pill">NEW</span>
+                  <strong class="new-item-name">${esc(this._displayName(d))}</strong>
+                  <span class="ip-chip">${esc(d.ip)}</span>
+                  <span class="cat-pill" style="background:${meta.soft};color:${meta.color}">${meta.icon} ${esc(meta.label)}</span>
+                  ${d.mac ? `<span class="mono">${esc(d.mac)}</span>` : ""}
+                  ${ago ? `<span class="new-time">joined ${esc(ago)}</span>` : ""}
+                </div>
+                <div class="new-item-actions">
+                  <button class="btn-sm" data-locate-ip="${esc(d.ip)}" title="Locate on Map">📍 Map</button>
+                  <button class="btn-sm" data-edit-ip="${esc(d.ip)}">✎ Name</button>
+                  <button class="btn-amber-sm" data-ack-ip="${esc(d.ip)}" data-ack-key="${esc(d.key || "")}">✓ Known</button>
+                </div>
+              </div>`;
+          }).join("")}
+        </div>
+      </section>`;
+  }
+
+  _renderNewModal() {
+    if (!this._showNewModal) return "";
+    const unack = this._newDevices();
+    const recent = this._recentJoins();
+    const renderItem = (d, showAck) => {
+      const meta = CATEGORY_META[d.category] || CATEGORY_META.client;
+      const ago = this._timeAgo(d.first_seen);
+      const exact = d.first_seen ? new Date(d.first_seen).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
+      return `
+        <div class="new-modal-row ${d.online ? "" : "is-offline"}">
+          <div class="new-modal-main">
+            <div class="new-modal-top">
+              <span class="status-dot ${d.online ? "online" : "offline"}"></span>
+              <strong>${esc(this._displayName(d))}</strong>
+              ${showAck ? `<span class="new-pill">NEW</span>` : ""}
+              <span class="ip-chip">${esc(d.ip)}</span>
+              <span class="cat-pill" style="background:${meta.soft};color:${meta.color}">${meta.icon} ${esc(meta.label)}</span>
+            </div>
+            <div class="new-modal-sub">
+              ${d.mac ? `<span class="mono">${esc(d.mac)}</span>` : ""}
+              ${exact ? `<span>Joined ${esc(exact)}${ago ? ` (${esc(ago)})` : ""}</span>` : ""}
+            </div>
+          </div>
+          <div class="new-modal-btns">
+            <button class="btn-icon" data-locate-ip="${esc(d.ip)}" title="Locate on Map">📍</button>
+            <button class="btn-sm" data-edit-ip="${esc(d.ip)}">✎ Edit</button>
+            ${showAck ? `<button class="btn-amber-sm" data-ack-ip="${esc(d.ip)}" data-ack-key="${esc(d.key || "")}">✓ Known</button>` : ""}
+          </div>
+        </div>`;
+    };
+    return `
+      <div class="modal-backdrop" id="newBackdrop" data-backdrop="new">
+        <div class="modal modal-wide">
+          <div class="modal-head">
+            <h3>🔔 New &amp; Recently Joined Devices</h3>
+            <button class="btn-icon" id="closeNewModal">✕</button>
+          </div>
+          <div class="modal-form">
+            <div class="new-sec-head">
+              <strong>Unacknowledged New Devices (${unack.length})</strong>
+              ${unack.length ? `<button type="button" class="btn-amber-sm" id="modalAckAllBtn">✓ Mark All Known</button>` : ""}
+            </div>
+            ${unack.length
+              ? `<div class="new-modal-list">${unack.map((d) => renderItem(d, true)).join("")}</div>`
+              : `<div class="all-known-box">✓ No unacknowledged new devices — everything on your network is known.</div>`}
+
+            <div class="new-sec-head" style="margin-top:8px">
+              <strong>Recent Join History (${recent.length})</strong>
+            </div>
+            ${recent.length
+              ? `<div class="new-modal-list">${recent.map((d) => renderItem(d, !d.acknowledged)).join("")}</div>`
+              : `<p class="help-text">Devices that join your network after initial setup will appear here with their join time, IP, and MAC address.</p>`}
+
+            <p class="help-text" style="margin-top:4px">Tip: Home Assistant exposes <code>sensor.lan_new_devices</code> and fires <code>lan_network_map_new_device</code> events so you can also send phone push alerts via automations.</p>
+            <div class="modal-actions">
+              <span></span>
+              <button type="button" class="btn-ghost" id="doneNewModal">Done</button>
+            </div>
+          </div>
+        </div>
+      </div>`;
+  }
+
   _renderLightbox() {
     if (!this._lightboxUrl) return "";
     return `
@@ -1892,6 +2055,7 @@ class LanNetworkMapPanel extends HTMLElement {
     const camOn = camDevs.filter((d) => d.online).length;
     const srvDevs = devices.filter((d) => ["server", "nas", "vm", "nvr", "printer"].includes(d.category));
     const srvOn = srvDevs.filter((d) => d.online).length;
+    const newCount = this._newDevices().length;
 
     const prefix = this._subnetPrefix();
     const usedInSubnet = new Set(
@@ -1960,6 +2124,49 @@ class LanNetworkMapPanel extends HTMLElement {
         .btn-sm:hover, .btn-sm.btn-active { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
         .btn-sm:disabled { opacity: .6; cursor: wait; }
         .btn-primary-sm { display: inline-flex; align-items: center; text-decoration: none; background: var(--accent); color: #fff; border: none; padding: 5px 10px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+        .btn-amber-sm { display: inline-flex; align-items: center; gap: 4px; background: #f59e0b; color: #fff; border: none; border-radius: 8px; padding: 5px 9px; font: inherit; font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap; }
+        .btn-amber-sm:hover { background: #d97706; }
+        .btn-new-alert { background: rgba(245,158,11,0.14) !important; border-color: #f59e0b !important; color: #b45309 !important; font-weight: 700 !important; }
+        .app[data-theme="dark"] .btn-new-alert { color: #fbbf24 !important; }
+        .new-pill { display: inline-flex; align-items: center; background: #f59e0b; color: #fff; font-size: 9.5px; font-weight: 800; letter-spacing: 0.04em; padding: 2px 6px; border-radius: 999px; white-space: nowrap; }
+        .pill-new-hi:not(.active) { border-color: #f59e0b; color: #b45309; background: rgba(245,158,11,0.12); }
+        .app[data-theme="dark"] .pill-new-hi:not(.active) { color: #fbbf24; }
+        .new-cnt-badge { display: inline-grid; place-items: center; min-width: 17px; height: 17px; padding: 0 5px; border-radius: 999px; background: #f59e0b; color: #fff; font-size: 10.5px; font-weight: 800; margin-left: 4px; }
+
+        /* New Devices Alert Banner & Modal */
+        .new-banner {
+          background: linear-gradient(135deg, rgba(245,158,11,0.12), rgba(2,132,199,0.06));
+          border: 1px solid rgba(245,158,11,0.55); border-left: 4px solid #f59e0b;
+          border-radius: var(--radius); padding: 11px 14px; margin-bottom: 12px; box-shadow: var(--shadow);
+        }
+        .new-banner-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 9px; }
+        .new-banner-title { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+        .new-banner-head-actions { display: flex; gap: 6px; align-items: center; }
+        .pulse-dot { width: 10px; height: 10px; border-radius: 50%; background: #f59e0b; box-shadow: 0 0 0 4px rgba(245,158,11,0.28); flex-shrink: 0; }
+        .new-banner-list { display: flex; flex-direction: column; gap: 6px; }
+        .new-item-row {
+          display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+          background: var(--surface); border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px;
+        }
+        .new-item-info { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+        .new-item-name { font-size: 13px; }
+        .new-time { font-size: 11px; color: var(--text-muted); }
+        .new-item-actions { display: flex; gap: 5px; align-items: center; }
+        .kpi-card.kpi-clickable { cursor: pointer; }
+        .kpi-card.kpi-clickable:hover { border-color: var(--accent); }
+        .kpi-card.kpi-alert { border-color: rgba(245,158,11,0.65); border-left: 4px solid #f59e0b; background: linear-gradient(135deg, var(--surface), rgba(245,158,11,0.08)); }
+        .ip-cell.is-new-cell { border-color: #f59e0b; box-shadow: inset 0 0 0 1px rgba(245,158,11,0.55); }
+        .cell-new { font-size: 8px; font-weight: 800; color: #fff; background: #f59e0b; padding: 1px 4px; border-radius: 999px; }
+        .modal.modal-wide { max-width: 650px; }
+        .new-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; }
+        .new-modal-list { display: flex; flex-direction: column; gap: 6px; max-height: 260px; overflow-y: auto; }
+        .new-modal-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border-radius: 9px; background: var(--surface-2); border: 1px solid var(--border); }
+        .new-modal-row.is-offline { opacity: 0.72; }
+        .new-modal-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+        .new-modal-top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; }
+        .new-modal-sub { display: flex; flex-wrap: wrap; gap: 8px; font-size: 11px; color: var(--text-muted); }
+        .new-modal-btns { display: flex; gap: 5px; align-items: center; }
+        .all-known-box { padding: 10px 12px; border-radius: 9px; background: var(--ok-soft); color: var(--ok); font-size: 12.5px; font-weight: 600; }
         .btn-danger { background: var(--down-soft); color: var(--down); border: 1px solid transparent; padding: 7px 12px; font-size: 12.5px; font-weight: 600; }
         .btn-danger:hover { border-color: var(--down); }
         .btn-icon { background: transparent; border: 1px solid transparent; color: var(--text-muted); padding: 4px 7px; font-size: 14px; }
@@ -2281,6 +2488,7 @@ class LanNetworkMapPanel extends HTMLElement {
 
           <div class="actions">
             <button class="btn-primary" id="scanBtn" ${this._scanning ? "disabled" : ""}>${this._scanning ? "Scanning..." : "↻ Scan"}</button>
+            <button class="btn-ghost desktop-act ${newCount ? "btn-new-alert" : ""}" id="newOpenBtn">🔔 New${newCount ? `<span class="new-cnt-badge">${newCount}</span>` : ""}</button>
             <button class="btn-ghost desktop-act" id="groupsOpenBtn">🏷️ Groups</button>
             <button class="btn-ghost desktop-act" id="addBtn">+ Add</button>
             <button class="btn-ghost desktop-act" id="importOpenBtn">⇅ JSON</button>
@@ -2301,6 +2509,7 @@ class LanNetworkMapPanel extends HTMLElement {
             <span class="badge-soft">Scan ${esc(lastScan)}</span>
           </div>
           <div class="m-tools">
+            <button class="btn-sm ${newCount ? "btn-new-alert" : ""}" id="mNewBtn">🔔 New${newCount ? ` (${newCount})` : ""}</button>
             <button class="btn-sm" id="mAddBtn">+ Add</button>
             <button class="btn-sm" id="mGroupsBtn">🏷️ Groups</button>
             <button class="btn-sm" id="mImportBtn">⇅ JSON</button>
@@ -2314,9 +2523,11 @@ class LanNetworkMapPanel extends HTMLElement {
 
         <main class="container">
           ${this._error ? `<div class="error-banner"><span>${esc(this._error)}</span><button id="dismissError" aria-label="Dismiss">✕</button></div>` : ""}
+          ${this._renderNewAlertBanner()}
 
           <section class="kpi-grid">
             <div class="kpi-card"><div class="kpi-label">Devices Online</div><div class="kpi-val">${online} <span class="kpi-sub">/ ${total} known</span></div></div>
+            <div class="kpi-card kpi-clickable ${newCount ? "kpi-alert" : ""}" id="kpiNewCard" title="Click to view new & recently joined devices"><div class="kpi-label">New Devices</div><div class="kpi-val">${newCount} <span class="kpi-sub">${newCount ? "unreviewed" : "all known"}</span></div></div>
             <div class="kpi-card"><div class="kpi-label">Network &amp; Bridges</div><div class="kpi-val">${netOn} <span class="kpi-sub">/ ${netDevs.length} online</span></div></div>
             <div class="kpi-card"><div class="kpi-label">IP Cameras</div><div class="kpi-val">${camOn} <span class="kpi-sub">/ ${camDevs.length} online</span></div></div>
             <div class="kpi-card"><div class="kpi-label">Servers, VMs &amp; NVR</div><div class="kpi-val">${srvOn} <span class="kpi-sub">/ ${srvDevs.length} online</span></div></div>
@@ -2337,6 +2548,7 @@ class LanNetworkMapPanel extends HTMLElement {
         ${this._renderEditModal()}
         ${this._renderGroupsModal()}
         ${this._renderZonesModal()}
+        ${this._renderNewModal()}
         ${this._renderImportModal()}
         ${this._renderLightbox()}
         ${this._toast ? `<div id="toastEl" class="toast toast-${this._toastKind}">${esc(this._toast)}</div>` : ""}
@@ -2374,12 +2586,21 @@ class LanNetworkMapPanel extends HTMLElement {
     const openAdd = () => this._openEdit({}, { isNewCell: true });
     const openGroups = () => { this._showGroups = true; this._render({ preserveScroll: true }); };
     const openImport = () => { this._showImport = true; this._render({ preserveScroll: true }); };
+    const openNewModal = () => { this._showNewModal = true; this._render({ preserveScroll: true }); };
     root.getElementById("addBtn")?.addEventListener("click", openAdd);
     root.getElementById("mAddBtn")?.addEventListener("click", openAdd);
     root.getElementById("groupsOpenBtn")?.addEventListener("click", openGroups);
     root.getElementById("mGroupsBtn")?.addEventListener("click", openGroups);
     root.getElementById("importOpenBtn")?.addEventListener("click", openImport);
     root.getElementById("mImportBtn")?.addEventListener("click", openImport);
+    root.getElementById("newOpenBtn")?.addEventListener("click", openNewModal);
+    root.getElementById("mNewBtn")?.addEventListener("click", openNewModal);
+    root.getElementById("kpiNewCard")?.addEventListener("click", openNewModal);
+    root.getElementById("bannerViewAllBtn")?.addEventListener("click", openNewModal);
+    root.getElementById("bannerAckAllBtn")?.addEventListener("click", () => this._acknowledgeNew({ all: true }));
+    root.getElementById("modalAckAllBtn")?.addEventListener("click", () => this._acknowledgeNew({ all: true }));
+    root.getElementById("closeNewModal")?.addEventListener("click", () => { this._showNewModal = false; this._render({ preserveScroll: true }); });
+    root.getElementById("doneNewModal")?.addEventListener("click", () => { this._showNewModal = false; this._render({ preserveScroll: true }); });
 
     root.querySelectorAll("[data-theme-set]").forEach((b) =>
       b.addEventListener("click", () => this._setTheme(b.getAttribute("data-theme-set")))
@@ -2607,12 +2828,23 @@ class LanNetworkMapPanel extends HTMLElement {
     root.querySelectorAll("[data-locate-ip]").forEach((el) =>
       el.addEventListener("click", (e) => {
         e.stopPropagation();
+        this._showNewModal = false;
         this._locateOnMap(el.getAttribute("data-locate-ip"));
+      })
+    );
+    root.querySelectorAll("[data-ack-ip]").forEach((el) =>
+      el.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this._acknowledgeNew({
+          ip: el.getAttribute("data-ack-ip") || "",
+          key: el.getAttribute("data-ack-key") || "",
+        });
       })
     );
     root.querySelectorAll("[data-edit-ip]").forEach((el) =>
       el.addEventListener("click", (e) => {
         e.stopPropagation();
+        this._showNewModal = false;
         const ip = el.getAttribute("data-edit-ip");
         this._openEdit(this._state?.devices?.[ip] || { ip });
       })
@@ -2638,6 +2870,7 @@ class LanNetworkMapPanel extends HTMLElement {
         if (kind === "edit") { this._editDevice = null; this._confirmDelete = false; }
         else if (kind === "groups") this._showGroups = false;
         else if (kind === "zones") { this._showZones = false; this._zonesDraft = null; }
+        else if (kind === "new") this._showNewModal = false;
         else if (kind === "import") this._showImport = false;
         this._render({ preserveScroll: true });
       })
